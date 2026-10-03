@@ -1,6 +1,7 @@
 package feedback
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -21,8 +22,19 @@ const gortEdgePrefix = "[GORT_EDGE]"
 //	{COVERED_OP} {opId1, opId2}
 //	{TIMEOUT_OP} {opId1, opId2}
 func ParseSignals(s string) (pairSignals, opSignals []*CoverageSignal) {
+	return ParseSignalsContext(context.Background(), s)
+}
+
+// ParseSignalsContext 保留原有解析规则，取消时返回已解析的信号。
+func ParseSignalsContext(ctx context.Context, s string) (pairSignals, opSignals []*CoverageSignal) {
+	if ctx.Err() != nil {
+		return
+	}
 	lines := strings.Split(s, "\n")
 	for _, line := range lines {
+		if ctx.Err() != nil {
+			return
+		}
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -100,13 +112,24 @@ func parseSignal(line string) *CoverageSignal {
 //	[FB]chan: obj=ADDR; opId=ID; gid=ID; op=TYPE;
 //	[FB]wg: obj=ADDR; opId=ID; gid=ID; op=TYPE;
 func ParseStdPairs(s string) ([]*SuspiciousPairInfo, []*OpInfo, error) {
+	return ParseStdPairsContext(context.Background(), s)
+}
+
+// ParseStdPairsContext 取消时保留已经完整解析的并发对和操作。
+func ParseStdPairsContext(ctx context.Context, s string) ([]*SuspiciousPairInfo, []*OpInfo, error) {
 	var results []*SuspiciousPairInfo
 	var ops []*OpInfo
+	if err := ctx.Err(); err != nil {
+		return results, ops, err
+	}
 
 	// 按行分割
 	lines := strings.Split(s, "\n")
 
 	for _, line := range lines {
+		if err := ctx.Err(); err != nil {
+			return results, ops, err
+		}
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -324,12 +347,23 @@ func parseFBOp(line string) (*OpInfo, error) {
 // ParseGortPairs 从stderr解析goroutine并发对信息和[FB]操作日志
 // 对标 ParseStdPairs，但返回 GortPairInfo 而非 SuspiciousPairInfo
 func ParseGortPairs(s string) ([]*GortPairInfo, []*OpInfo, error) {
+	return ParseGortPairsContext(context.Background(), s)
+}
+
+// ParseGortPairsContext 取消时保留已经完整解析的并发对和操作。
+func ParseGortPairsContext(ctx context.Context, s string) ([]*GortPairInfo, []*OpInfo, error) {
 	var results []*GortPairInfo
 	var ops []*OpInfo
+	if err := ctx.Err(); err != nil {
+		return results, ops, err
+	}
 
 	lines := strings.Split(s, "\n")
 
 	for _, line := range lines {
+		if err := ctx.Err(); err != nil {
+			return results, ops, err
+		}
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -355,10 +389,21 @@ func ParseGortPairs(s string) ([]*GortPairInfo, []*OpInfo, error) {
 
 // ParseGortEdges 从混合控制台输出中解析逐行JSON格式的goroutine父子边。
 func ParseGortEdges(s string) ([]*GortEdge, error) {
+	return ParseGortEdgesContext(context.Background(), s)
+}
+
+// ParseGortEdgesContext 取消时返回已解析的边以及取消原因。
+func ParseGortEdgesContext(ctx context.Context, s string) ([]*GortEdge, error) {
 	var edges []*GortEdge
 	var firstErr error
+	if err := ctx.Err(); err != nil {
+		return edges, err
+	}
 
 	for lineNumber, line := range strings.Split(s, "\n") {
+		if err := ctx.Err(); err != nil {
+			return edges, err
+		}
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, gortEdgePrefix) {
 			continue
@@ -383,10 +428,21 @@ const funcEdgePrefix = "[FUNC_EDGE]"
 // ParseFuncEdges 从 stderr 解析 JSON 格式的函数调用者-被调用者边。
 // 格式: [FUNC_EDGE] {"caller":...,"callee":...,"count":...}
 func ParseFuncEdges(s string) ([]*FuncEdge, error) {
+	return ParseFuncEdgesContext(context.Background(), s)
+}
+
+// ParseFuncEdgesContext 取消时返回已解析的边以及取消原因。
+func ParseFuncEdgesContext(ctx context.Context, s string) ([]*FuncEdge, error) {
 	var edges []*FuncEdge
 	var firstErr error
+	if err := ctx.Err(); err != nil {
+		return edges, err
+	}
 
 	for lineNumber, line := range strings.Split(s, "\n") {
+		if err := ctx.Err(); err != nil {
+			return edges, err
+		}
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, funcEdgePrefix) {
 			continue

@@ -2,7 +2,6 @@ package fuzzer
 
 import (
 	"fmt"
-	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -24,6 +23,7 @@ type funcEdgeKey struct {
 // 对标 CorpusGort，但使用函数 ID（SuspiciousPairInfo）
 // 而非 goroutine ID（GortPairInfo）。
 type CorpusFunc struct {
+	sessionWork
 	mu              sync.RWMutex
 	CoveredConPairs map[string]*feedback.SuspiciousPairInfo
 	SusConPairs     map[string]*feedback.SuspiciousPairInfo
@@ -73,7 +73,9 @@ func (p *CorpusFunc) Get() *feedback.InputPair {
 	if atomic.LoadUint32(p.phase) == uint32(0) {
 		return nil
 	}
-	p.mu.Lock()
+	if !p.lock(&p.mu) {
+		return nil
+	}
 	defer p.mu.Unlock()
 
 	if p.attempts == nil {
@@ -84,6 +86,9 @@ func (p *CorpusFunc) Get() *feedback.InputPair {
 	}
 	result := make([]*feedback.SuspiciousPairInfo, 0, len(p.TryPairs))
 	for key, pair := range p.TryPairs {
+		if p.canceled() {
+			return nil
+		}
 		result = append(result, pair)
 		p.attempts[key]++
 	}
@@ -98,18 +103,21 @@ func (p *CorpusFunc) GetInput() *PairInput {
 	if fp == nil || len(fp.TryPair) == 0 {
 		return nil
 	}
-	return &PairInput{Pairs: funcToConcurrencyPairs(fp.TryPair)}
+	return &PairInput{Pairs: funcToConcurrencyPairsContext(p.ctx, fp.TryPair)}
 }
 
 // AddConcurrencyPairs 实现了 PairCorpus 接口。
 func (p *CorpusFunc) AddConcurrencyPairs(pairs []feedback.ConcurrencyPair) {
-	p.AddPair(toFuncPairs(pairs))
+	p.AddPair(toFuncPairsContext(p.ctx, pairs))
 }
 
 // AddConcurrencyEdges 实现了 PairCorpus 接口。
 func (p *CorpusFunc) AddConcurrencyEdges(edges []feedback.ConcurrencyEdge) int {
 	funcEdges := make([]*feedback.FuncEdge, 0, len(edges))
 	for _, e := range edges {
+		if p.canceled() {
+			return 0
+		}
 		if fe, ok := e.(*feedback.FuncEdge); ok {
 			funcEdges = append(funcEdges, fe)
 		}
@@ -121,16 +129,21 @@ func (p *CorpusFunc) AddConcurrencyEdges(edges []feedback.ConcurrencyEdge) int {
 // 函数对被覆盖时，经 byFunc 索引（[FB] 日志 fids 字段）增量生成 OP 种子，
 // 与 goroutine 模式的 OnGortCovered 语义对齐。
 func (p *CorpusFunc) OnCoveredByOp(opCorpus *CorpusOp, pairs []feedback.ConcurrencyPair) {
-	opCorpus.OnFuncCovered(toFuncPairs(pairs))
+	opCorpus.OnFuncCovered(toFuncPairsContext(p.ctx, pairs))
 }
 
 // SnapshotCovered 返回当前已覆盖函数对的切片副本（持读锁，供外部安全读取）。
 func (p *CorpusFunc) SnapshotCovered() []*feedback.SuspiciousPairInfo {
-	p.mu.RLock()
+	if !p.rlock(&p.mu) {
+		return nil
+	}
 	defer p.mu.RUnlock()
 
 	pairs := make([]*feedback.SuspiciousPairInfo, 0, len(p.CoveredConPairs))
 	for _, pair := range p.CoveredConPairs {
+		if p.canceled() {
+			return nil
+		}
 		if pair != nil {
 			pairs = append(pairs, pair)
 		}
@@ -155,37 +168,48 @@ func (p *CorpusFunc) ModeName() string {
 
 // ApplyConcurrencySignals 实现了 PairCorpus 接口。
 func (p *CorpusFunc) ApplyConcurrencySignals(signals []*feedback.CoverageSignal) []feedback.ConcurrencyPair {
-	return funcToConcurrencyPairs(p.ApplySignals(signals))
+	return funcToConcurrencyPairsContext(p.ctx, p.ApplySignals(signals))
 }
 
 // AddPair 合并单次执行中观测/推测出的函数对。
 func (p *CorpusFunc) AddPair(feedPair []*feedback.SuspiciousPairInfo) {
-	p.mu.Lock()
+	if !p.lock(&p.mu) {
+		return
+	}
 	defer p.mu.Unlock()
 
 	suspectsChanged := false
 	var newlyObserved []*feedback.SuspiciousPairInfo
 	for _, pair := range feedPair {
+		if p.canceled() {
+			return
+		}
 		if pair == nil || pair.FuncID1 == 0 || pair.FuncID2 == 0 || pair.FuncID1 == pair.FuncID2 {
 			continue
 		}
 		key := pair.PairKey()
 		signalKey := pair.SignalKey()
 		if pair.IsObserved {
-			if hasFuncSignalPair(p.CoveredConPairs, signalKey) {
+			if p.hasSignalPair(p.CoveredConPairs, signalKey) {
 				continue
 			}
-			removeFuncSignalPairs(p.SusConPairs, signalKey, p.pairTimeouts, p.TryPairs)
-			removeFuncSignalPairs(p.InfeasiblePairs, signalKey, nil, nil)
+			p.removeSignalPairs(p.SusConPairs, signalKey, p.pairTimeouts, p.TryPairs)
+			p.removeSignalPairs(p.InfeasiblePairs, signalKey, nil, nil)
+			if p.canceled() {
+				return
+			}
 			p.CoveredConPairs[key] = pair
 			newlyObserved = append(newlyObserved, pair)
 		} else {
-			if hasFuncSignalPair(p.CoveredConPairs, signalKey) ||
-				hasFuncSignalPair(p.InfeasiblePairs, signalKey) {
+			if p.hasSignalPair(p.CoveredConPairs, signalKey) ||
+				p.hasSignalPair(p.InfeasiblePairs, signalKey) {
 				continue
 			}
 			found := false
 			for _, existing := range p.SusConPairs {
+				if p.canceled() {
+					return
+				}
 				if existing == nil || existing.SignalKey() != signalKey {
 					continue
 				}
@@ -197,6 +221,9 @@ func (p *CorpusFunc) AddPair(feedPair []*feedback.SuspiciousPairInfo) {
 				}
 			}
 			if !found {
+				if p.canceled() {
+					return
+				}
 				p.SusConPairs[key] = pair
 				suspectsChanged = true
 			}
@@ -205,6 +232,9 @@ func (p *CorpusFunc) AddPair(feedPair []*feedback.SuspiciousPairInfo) {
 
 	if atomic.LoadUint32(p.phase) == 1 {
 		for _, pair := range newlyObserved {
+			if p.canceled() {
+				return
+			}
 			if p.inferFromAnchorLocked(pair) > 0 {
 				suspectsChanged = true
 			}
@@ -217,11 +247,16 @@ func (p *CorpusFunc) AddPair(feedPair []*feedback.SuspiciousPairInfo) {
 
 // AddFuncEdges 合并单次执行中的函数调用者-被调用者边。
 func (p *CorpusFunc) AddFuncEdges(edges []*feedback.FuncEdge) int {
-	p.mu.Lock()
+	if !p.lock(&p.mu) {
+		return 0
+	}
 	defer p.mu.Unlock()
 
 	runHits := make(map[funcEdgeKey]uint64)
 	for _, edge := range edges {
+		if p.canceled() {
+			return 0
+		}
 		if edge == nil || edge.Count == 0 || edge.Callee == 0 || edge.Caller == edge.Callee {
 			continue
 		}
@@ -231,6 +266,9 @@ func (p *CorpusFunc) AddFuncEdges(edges []*feedback.FuncEdge) int {
 
 	newEdges := 0
 	for key, hits := range runHits {
+		if p.canceled() {
+			return 0
+		}
 		if _, exists := p.edgeHits[key]; !exists {
 			newEdges++
 			if p.callers[key.callee] == nil {
@@ -255,7 +293,9 @@ func (p *CorpusFunc) AddFuncEdges(edges []*feedback.FuncEdge) int {
 
 // TryEndPreExec 判断预执行种子收集是否应结束。
 func (p *CorpusFunc) TryEndPreExec(maxRounds int) {
-	p.mu.Lock()
+	if !p.lock(&p.mu) {
+		return
+	}
 	defer p.mu.Unlock()
 
 	if atomic.LoadUint32(p.phase) == 1 {
@@ -282,6 +322,9 @@ func (p *CorpusFunc) TryEndPreExec(maxRounds int) {
 
 // RefillTryPairs 用得分最高的 SusConPairs 替换 TryPairs。
 func (p *CorpusFunc) RefillTryPairs() {
+	if p.canceled() {
+		return
+	}
 	p.TryPairs = make(map[string]*feedback.SuspiciousPairInfo)
 	if len(p.SusConPairs) == 0 {
 		return
@@ -293,23 +336,31 @@ func (p *CorpusFunc) RefillTryPairs() {
 	}
 	candidates := make([]cand, 0, len(p.SusConPairs))
 	for key, pair := range p.SusConPairs {
+		if p.canceled() {
+			return
+		}
 		candidates = append(candidates, cand{key, pair})
 	}
 
-	sort.Slice(candidates, func(i, j int) bool {
+	if !p.sort(candidates, func(i, j int) bool {
 		iScore := p.funcScore(candidates[i].key)
 		jScore := p.funcScore(candidates[j].key)
 		if iScore == jScore {
 			return candidates[i].key < candidates[j].key
 		}
 		return iScore > jScore
-	})
+	}) {
+		return
+	}
 
 	n := p.selectNum
 	if n > len(candidates) {
 		n = len(candidates)
 	}
 	for i := 0; i < n; i++ {
+		if p.canceled() {
+			return
+		}
 		p.TryPairs[candidates[i].key] = candidates[i].pair
 	}
 }
@@ -323,7 +374,14 @@ func (p *CorpusFunc) funcScore(key string) float64 {
 }
 
 func hasFuncSignalPair(pairs map[string]*feedback.SuspiciousPairInfo, signalKey string) bool {
+	return (&CorpusFunc{}).hasSignalPair(pairs, signalKey)
+}
+
+func (p *CorpusFunc) hasSignalPair(pairs map[string]*feedback.SuspiciousPairInfo, signalKey string) bool {
 	for _, pair := range pairs {
+		if p.canceled() {
+			return false
+		}
 		if pair != nil && pair.SignalKey() == signalKey {
 			return true
 		}
@@ -337,7 +395,19 @@ func removeFuncSignalPairs(
 	timeouts map[string]int,
 	tryPairs map[string]*feedback.SuspiciousPairInfo,
 ) {
+	(&CorpusFunc{}).removeSignalPairs(pairs, signalKey, timeouts, tryPairs)
+}
+
+func (p *CorpusFunc) removeSignalPairs(
+	pairs map[string]*feedback.SuspiciousPairInfo,
+	signalKey string,
+	timeouts map[string]int,
+	tryPairs map[string]*feedback.SuspiciousPairInfo,
+) {
 	for key, pair := range pairs {
+		if p.canceled() {
+			return
+		}
 		if pair == nil || pair.SignalKey() != signalKey {
 			continue
 		}
@@ -352,18 +422,24 @@ func removeFuncSignalPairs(
 }
 
 func (p *CorpusFunc) addInferredPairLocked(fid1, fid2 uint64, confidence float64, sourceType string) bool {
+	if p.canceled() {
+		return false
+	}
 	if fid1 == 0 || fid2 == 0 || fid1 == fid2 {
 		return false
 	}
 
 	signalKey := funcSignalKey(fid1, fid2)
-	if hasFuncSignalPair(p.CoveredConPairs, signalKey) || hasFuncSignalPair(p.InfeasiblePairs, signalKey) {
+	if p.hasSignalPair(p.CoveredConPairs, signalKey) || p.hasSignalPair(p.InfeasiblePairs, signalKey) {
 		return false
 	}
 
 	found := false
 	changed := false
 	for _, pair := range p.SusConPairs {
+		if p.canceled() {
+			return false
+		}
 		if pair == nil || pair.SignalKey() != signalKey {
 			continue
 		}
@@ -376,6 +452,9 @@ func (p *CorpusFunc) addInferredPairLocked(fid1, fid2 uint64, confidence float64
 	}
 	if found {
 		return changed
+	}
+	if p.canceled() {
+		return false
 	}
 
 	if fid2 < fid1 {
@@ -393,6 +472,9 @@ func (p *CorpusFunc) addInferredPairLocked(fid1, fid2 uint64, confidence float64
 }
 
 func (p *CorpusFunc) inferFromAnchorLocked(anchor *feedback.SuspiciousPairInfo) int {
+	if p.canceled() {
+		return 0
+	}
 	if anchor == nil || anchor.FuncID1 == 0 || anchor.FuncID2 == 0 || anchor.FuncID1 == anchor.FuncID2 {
 		return 0
 	}
@@ -400,11 +482,17 @@ func (p *CorpusFunc) inferFromAnchorLocked(anchor *feedback.SuspiciousPairInfo) 
 	changed := 0
 	inferSide := func(fid, other uint64) {
 		for caller := range p.callers[fid] {
+			if p.canceled() {
+				return
+			}
 			if p.addInferredPairLocked(caller, other, 0.5, "fuzz_inferred_adjacent") {
 				changed++
 			}
 		}
 		for callee := range p.callees[fid] {
+			if p.canceled() {
+				return
+			}
 			if p.addInferredPairLocked(callee, other, 0.3, "fuzz_inferred_adjacent") {
 				changed++
 			}
@@ -419,6 +507,9 @@ func (p *CorpusFunc) inferFromAnchorLocked(anchor *feedback.SuspiciousPairInfo) 
 func (p *CorpusFunc) inferFromAllCoveredLocked() int {
 	changed := 0
 	for _, pair := range p.CoveredConPairs {
+		if p.canceled() {
+			return 0
+		}
 		changed += p.inferFromAnchorLocked(pair)
 	}
 	return changed
@@ -426,12 +517,17 @@ func (p *CorpusFunc) inferFromAllCoveredLocked() int {
 
 // ApplySignals 应用函数级别的覆盖/超时信号。
 func (p *CorpusFunc) ApplySignals(signals []*feedback.CoverageSignal) []*feedback.SuspiciousPairInfo {
-	p.mu.Lock()
+	if !p.lock(&p.mu) {
+		return nil
+	}
 	defer p.mu.Unlock()
 
 	coveredSigKeys := make(map[string]struct{})
 	timeoutSigKeys := make(map[string]struct{})
 	for _, sig := range signals {
+		if p.canceled() {
+			return nil
+		}
 		if sig == nil {
 			continue
 		}
@@ -447,10 +543,16 @@ func (p *CorpusFunc) ApplySignals(signals []*feedback.CoverageSignal) []*feedbac
 	}
 
 	for sk := range timeoutSigKeys {
+		if p.canceled() {
+			return nil
+		}
 		if _, covered := coveredSigKeys[sk]; covered {
 			continue
 		}
 		for tryKey, tryPair := range p.SusConPairs {
+			if p.canceled() {
+				return nil
+			}
 			if tryPair.SignalKey() != sk {
 				continue
 			}
@@ -467,6 +569,9 @@ func (p *CorpusFunc) ApplySignals(signals []*feedback.CoverageSignal) []*feedbac
 
 	intersection := make(map[string]*feedback.SuspiciousPairInfo)
 	for tryKey, tryPair := range p.SusConPairs {
+		if p.canceled() {
+			return nil
+		}
 		if _, ok := coveredSigKeys[tryPair.SignalKey()]; ok {
 			intersection[tryKey] = tryPair
 		}
@@ -481,16 +586,25 @@ func (p *CorpusFunc) ApplySignals(signals []*feedback.CoverageSignal) []*feedbac
 
 	var newlyCovered []*feedback.SuspiciousPairInfo
 	for key, pair := range intersection {
+		if p.canceled() {
+			return nil
+		}
 		pair.Confidence = 1.0
 		pair.IsObserved = true
 		pair.SourceType = "fuzz_verified"
 		signalKey := pair.SignalKey()
-		removeFuncSignalPairs(p.SusConPairs, signalKey, p.pairTimeouts, p.TryPairs)
-		removeFuncSignalPairs(p.InfeasiblePairs, signalKey, nil, nil)
+		p.removeSignalPairs(p.SusConPairs, signalKey, p.pairTimeouts, p.TryPairs)
+		p.removeSignalPairs(p.InfeasiblePairs, signalKey, nil, nil)
+		if p.canceled() {
+			return nil
+		}
 		p.CoveredConPairs[key] = pair
 		newlyCovered = append(newlyCovered, pair)
 	}
 	for _, pair := range newlyCovered {
+		if p.canceled() {
+			return nil
+		}
 		p.inferFromAnchorLocked(pair)
 	}
 

@@ -49,7 +49,11 @@ type runAnalysis struct {
 // bugs 为本 Monitor 私有集合（驱动 fuzzing 进展判断）；shared 为可选的
 // 跨测试共享集合（非 nil 时同步写入，用于聚合报告）；bin/fn 记入证据供来源定位。
 func analyzeRun(ctx RunContext, executionID uint64, bugs, shared *bug.Set, bin, fn string) runAnalysis {
-	pairSignals, opSignals := feedback.ParseSignals(ctx.Out.O)
+	return analyzeRunContext(context.Background(), ctx, executionID, bugs, shared, bin, fn)
+}
+
+func analyzeRunContext(session context.Context, ctx RunContext, executionID uint64, bugs, shared *bug.Set, bin, fn string) runAnalysis {
+	pairSignals, opSignals := feedback.ParseSignalsContext(session, ctx.Out.O)
 	result := runAnalysis{
 		pairSignals: pairSignals,
 		opSignals:   opSignals,
@@ -60,8 +64,8 @@ func analyzeRun(ctx RunContext, executionID uint64, bugs, shared *bug.Set, bin, 
 		Mode:        "preexec",
 		Bin:         bin,
 		Fn:          fn,
-		PairCovered: coveredPairs(pairSignals),
-		OpCovered:   coveredPairs(opSignals),
+		PairCovered: coveredPairsContext(session, pairSignals),
+		OpCovered:   coveredPairsContext(session, opSignals),
 		Duration:    ctx.Out.Time,
 	}
 	hasInput := false
@@ -79,7 +83,7 @@ func analyzeRun(ctx RunContext, executionID uint64, bugs, shared *bug.Set, bin, 
 		hasInput = true
 	}
 	if hasInput {
-		evidence.Associated = matchesCoveredInput(ctx.In, pairSignals, opSignals)
+		evidence.Associated = matchesCoveredInputContext(session, ctx.In, pairSignals, opSignals)
 	}
 	if ctx.In.tryOpPair != nil {
 		evidence.OpInput = ctx.In.tryOpPair.ToString()
@@ -88,7 +92,9 @@ func analyzeRun(ctx RunContext, executionID uint64, bugs, shared *bug.Set, bin, 
 		evidence.ExitError = ctx.Out.Err.Error()
 	}
 
-	for _, event := range bug.Parse(ctx.Out.O, ctx.Out.Trace) {
+	// ParseContext stops scanning on cancellation. Preserve its completed
+	// events even if the deadline expired while parsing a later report.
+	for _, event := range bug.ParseContext(session, ctx.Out.O, ctx.Out.Trace) {
 		record, isNew := bugs.Add(event, evidence)
 		if shared != nil {
 			shared.Add(event, evidence)
@@ -107,8 +113,16 @@ func analyzeRun(ctx RunContext, executionID uint64, bugs, shared *bug.Set, bin, 
 }
 
 func coveredPairs(signals []*feedback.CoverageSignal) []bug.Pair {
+	return coveredPairsContext(context.Background(), signals)
+}
+
+func coveredPairsContext(session context.Context, signals []*feedback.CoverageSignal) []bug.Pair {
+	work := sessionWork{ctx: session}
 	pairs := make([]bug.Pair, 0, len(signals))
 	for _, signal := range signals {
+		if work.canceled() {
+			return pairs
+		}
 		if signal == nil || !signal.Success {
 			continue
 		}
@@ -118,14 +132,25 @@ func coveredPairs(signals []*feedback.CoverageSignal) []bug.Pair {
 }
 
 func matchesCoveredInput(in Input, pairSignals, opSignals []*feedback.CoverageSignal) bool {
+	return matchesCoveredInputContext(context.Background(), in, pairSignals, opSignals)
+}
+
+func matchesCoveredInputContext(session context.Context, in Input, pairSignals, opSignals []*feedback.CoverageSignal) bool {
+	work := sessionWork{ctx: session}
 	// 先检查统一的 pairInput，再回退到旧字段
 	matchPair := func() bool {
 		if in.pairInput != nil && !in.pairInput.IsEmpty() {
 			for _, signal := range pairSignals {
+				if work.canceled() {
+					return false
+				}
 				if signal == nil || !signal.Success {
 					continue
 				}
 				for _, pair := range in.pairInput.Pairs {
+					if work.canceled() {
+						return false
+					}
 					if pair != nil && pairSignalKey(pair.ID1(), pair.ID2()) == pairSignalKey(signal.PreID, signal.NextID) {
 						return true
 					}
@@ -133,10 +158,16 @@ func matchesCoveredInput(in Input, pairSignals, opSignals []*feedback.CoverageSi
 			}
 		} else if in.gortPair != nil && len(in.gortPair.TryPair) > 0 {
 			for _, signal := range pairSignals {
+				if work.canceled() {
+					return false
+				}
 				if signal == nil || !signal.Success {
 					continue
 				}
 				for _, pair := range in.gortPair.TryPair {
+					if work.canceled() {
+						return false
+					}
 					if pair != nil && pairSignalKey(pair.Gid1, pair.Gid2) == pairSignalKey(signal.PreID, signal.NextID) {
 						return true
 					}
@@ -144,10 +175,16 @@ func matchesCoveredInput(in Input, pairSignals, opSignals []*feedback.CoverageSi
 			}
 		} else if in.funcPair != nil && len(in.funcPair.TryPair) > 0 {
 			for _, signal := range pairSignals {
+				if work.canceled() {
+					return false
+				}
 				if signal == nil || !signal.Success {
 					continue
 				}
 				for _, pair := range in.funcPair.TryPair {
+					if work.canceled() {
+						return false
+					}
 					if pair != nil && pairSignalKey(pair.FuncID1, pair.FuncID2) == pairSignalKey(signal.PreID, signal.NextID) {
 						return true
 					}
@@ -163,10 +200,16 @@ func matchesCoveredInput(in Input, pairSignals, opSignals []*feedback.CoverageSi
 		return false
 	}
 	for _, signal := range opSignals {
+		if work.canceled() {
+			return false
+		}
 		if signal == nil || !signal.Success {
 			continue
 		}
 		for _, pair := range in.tryOpPair.TryPair {
+			if work.canceled() {
+				return false
+			}
 			if pair == nil || pair.Op1 == nil || pair.Op2 == nil {
 				continue
 			}
@@ -196,23 +239,38 @@ func shouldStopByFuzzTime(startTime time.Time, maxFuzzTime int) bool {
 }
 
 func sendMonitorLog(logCh chan<- string, message string) {
+	sendMonitorLogContext(context.Background(), logCh, message)
+}
+
+func sendMonitorLogContext(session context.Context, logCh chan<- string, message string) {
 	if logCh == nil {
 		return
 	}
-	logCh <- message
+	select {
+	case logCh <- message:
+	case <-session.Done():
+	}
 }
 
 func logBugFindings(logCh chan<- string, wid uint32, executionID uint64, findings []bugFinding) {
+	logBugFindingsContext(context.Background(), logCh, wid, executionID, findings)
+}
+
+func logBugFindingsContext(session context.Context, logCh chan<- string, wid uint32, executionID uint64, findings []bugFinding) {
+	work := sessionWork{ctx: session}
 	for _, finding := range findings {
+		if work.canceled() {
+			return
+		}
 		if normal {
-			sendMonitorLog(logCh, fmt.Sprintf(
+			sendMonitorLogContext(session, logCh, fmt.Sprintf(
 				"%s\t[WORKER %v] ORACLE kind=%s signature=%s new=%t count=%d associated=%t execution=%d message=%q",
 				time.Now().String(), wid, finding.event.Kind, finding.event.Signature,
 				finding.isNew, finding.record.Count, finding.record.Last.Associated,
 				executionID, finding.event.Message))
 		}
 		if finding.isNew && finding.event.Report != "" {
-			sendMonitorLog(logCh, fmt.Sprintf("%s\t[ORACLE REPORT] kind=%s signature=%s\n%s",
+			sendMonitorLogContext(session, logCh, fmt.Sprintf("%s\t[ORACLE REPORT] kind=%s signature=%s\n%s",
 				time.Now().String(), finding.event.Kind, finding.event.Signature, finding.event.Report))
 		}
 	}
@@ -230,14 +288,16 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	m.bugs = bug.NewSet()
 	debug := cfg.LogLevel == "debug"
 	info := debug || cfg.LogLevel == "info"
+	session, stop := newFuzzSession(startTime, cfg.MaxFuzzTime)
+	work := sessionWork{ctx: session}
 	// 根据颗粒度创建 adapter 与 PairCorpus（统一入口，避免多处模式分支）
 	adapter := GetAdapter(cfg.Granularity)
-	pairCorpus := adapter.NewCorpus(&cfg.Phase)
+	pairCorpus := adapter.NewCorpusContext(session, &cfg.Phase)
 
 	corpusOp := NewCorpusOp(&cfg.Phase)
+	corpusOp.setContext(session)
 	wid := atomic.AddUint32(&workerID, 1)
 	ch := make(chan RunContext)
-	session, stop := context.WithCancel(context.Background())
 	var workers sync.WaitGroup
 	defer func() {
 		stop()
@@ -247,12 +307,20 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	dowork := func() {
 		defer workers.Done()
 		for {
-			if session.Err() != nil {
+			if work.canceled() {
+				return
+			}
+			pairInput := pairCorpus.GetInput()
+			if work.canceled() {
+				return
+			}
+			opInput := corpusOp.Get()
+			if work.canceled() {
 				return
 			}
 			in := Input{
-				pairInput:      pairCorpus.GetInput(),
-				tryOpPair:      corpusOp.Get(),
+				pairInput:      pairInput,
+				tryOpPair:      opInput,
 				cmd:            cfg.Bin,
 				args:           []string{"-test.v", "-test.run", "^" + regexp.QuoteMeta(cfg.Fn) + "$"},
 				timeout:        cfg.TimeOut,
@@ -274,18 +342,16 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		workers.Add(1)
 		go dowork()
 	}
-	// 周期 tick：worker 尚无结果时，
-	// 主循环也能感知时间流逝并检查 MaxFuzzTime，否则会永远阻塞在 <-ch。
-	fuzzTick := time.NewTicker(time.Second)
-	defer fuzzTick.Stop()
+	// The same deadline reaches result waits, corpus computations and child
+	// executions. No additional execution or binary-level time limit is added.
 	for {
 		if m.etimes >= m.max {
 			stop()
 			return monitorResult(m.bugs)
 		}
-		if shouldStopByFuzzTime(startTime, cfg.MaxFuzzTime) {
+		if work.canceled() || shouldStopByFuzzTime(startTime, cfg.MaxFuzzTime) {
 			if info {
-				sendMonitorLog(cfg.LogCh, fmt.Sprintf("%s\t[WORKER] MaxFuzzTime %ds reached, elapsed %.3fs",
+				sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("%s\t[WORKER] MaxFuzzTime %ds reached, elapsed %.3fs",
 					time.Now().String(), cfg.MaxFuzzTime, time.Since(startTime).Seconds()))
 			}
 			stop()
@@ -294,8 +360,11 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		var ctx RunContext
 		select {
 		case ctx = <-ch:
-		case <-fuzzTick.C:
-			continue
+		case <-session.Done():
+			return monitorResult(m.bugs)
+		}
+		if work.canceled() {
+			return monitorResult(m.bugs)
 		}
 		executionID := uint64(atomic.AddInt32(&m.etimes, 1))
 		var inputc string
@@ -303,14 +372,17 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		inputc = "empty chain"
 
 		if debug {
-			sendMonitorLog(cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Input: %s", time.Now().String(), wid, inputc))
+			sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Input: %s", time.Now().String(), wid, inputc))
 		}
 
-		analysis := analyzeRun(ctx, executionID, m.bugs, cfg.SharedBugs, cfg.Bin, cfg.Fn)
-		logBugFindings(cfg.LogCh, wid, executionID, analysis.findings)
+		analysis := analyzeRunContext(session, ctx, executionID, m.bugs, cfg.SharedBugs, cfg.Bin, cfg.Fn)
+		logBugFindingsContext(session, cfg.LogCh, wid, executionID, analysis.findings)
+		if work.canceled() {
+			return monitorResult(m.bugs)
+		}
 
 		// stderr → 种子信息（通过 GranularityAdapter 解析，按颗粒度分发）
-		pairs, opInfos, err := adapter.ParsePairs(ctx.Out.Trace)
+		pairs, opInfos, err := adapter.ParsePairsContext(session, ctx.Out.Trace)
 		if err == nil {
 			if len(pairs) > 0 {
 				pairCorpus.AddConcurrencyPairs(pairs)
@@ -319,13 +391,19 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 				corpusOp.Add(opInfos)
 			}
 		}
+		if work.canceled() {
+			return monitorResult(m.bugs)
+		}
 		newEdges := 0
-		edges, err := adapter.ParseEdges(ctx.Out.Trace)
+		edges, err := adapter.ParseEdgesContext(session, ctx.Out.Trace)
 		if len(edges) > 0 {
 			newEdges = pairCorpus.AddConcurrencyEdges(edges)
 		}
 		if err != nil && debug {
-			sendMonitorLog(cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Failed to parse some topology edges: %v", time.Now().String(), wid, err))
+			sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Failed to parse some topology edges: %v", time.Now().String(), wid, err))
+		}
+		if work.canceled() {
+			return monitorResult(m.bugs)
 		}
 
 		// 预执行阶段判断（通过接口统一调用）
@@ -333,11 +411,14 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			pairCorpus.TryEndPreExec(cfg.MaxPreExecRound)
 			pairCorpus.OnPreExecEnd(corpusOp)
 		}
+		if work.canceled() {
+			return monitorResult(m.bugs)
+		}
 
 		// fuzzing 阶段
 		pairSignals, opSignals := analysis.pairSignals, analysis.opSignals
 		if debug {
-			sendMonitorLog(cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Signals: pair=%d op=%d",
+			sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Signals: pair=%d op=%d",
 				time.Now().String(), wid, len(pairSignals), len(opSignals)))
 		}
 		madeProgress := analysis.newOracleFinding || newEdges > 0 || pairCorpus.InPreExec()
@@ -355,6 +436,9 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 				}
 			}
 		}
+		if work.canceled() {
+			return monitorResult(m.bugs)
+		}
 
 		if madeProgress {
 			quit = cfg.MaxQuit
@@ -367,7 +451,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		}
 		if quit <= 0 {
 			if info {
-				sendMonitorLog(cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Fuzzing seems useless, QUIT", time.Now().String(), wid))
+				sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Fuzzing seems useless, QUIT", time.Now().String(), wid))
 			}
 			stop()
 			return monitorResult(m.bugs)

@@ -1,6 +1,10 @@
 package fuzzer
 
-import "toolkit/pkg/feedback"
+import (
+	"context"
+
+	"toolkit/pkg/feedback"
+)
 
 // ConcurrentPair 是并发实体对的公共接口。
 // goroutine 对（GortPairInfo）与函数对（SuspiciousPairInfo）
@@ -25,12 +29,37 @@ type GranularityAdapter struct {
 	ParseEdges EdgeParser
 }
 
+// ParsePairsContext 在 adapter 中统一选择支持取消的模式解析器。
+func (a *GranularityAdapter) ParsePairsContext(ctx context.Context, stderr string) ([]ConcurrentPair, []*feedback.OpInfo, error) {
+	if a.Mode == ModeFunction {
+		return wrapFuncPairParserContext(ctx, stderr)
+	}
+	return wrapGortPairParserContext(ctx, stderr)
+}
+
+// ParseEdgesContext 在 adapter 中统一选择支持取消的拓扑解析器。
+func (a *GranularityAdapter) ParseEdgesContext(ctx context.Context, stderr string) ([]TopologyEdge, error) {
+	if a.Mode == ModeFunction {
+		return wrapFuncEdgeParserContext(ctx, stderr)
+	}
+	return wrapGortEdgeParserContext(ctx, stderr)
+}
+
 // NewCorpus 创建与该 adapter 模式匹配的 PairCorpus 实现。
 func (a *GranularityAdapter) NewCorpus(phase *uint32) PairCorpus {
+	return a.NewCorpusContext(nil, phase)
+}
+
+// NewCorpusContext 在启动 worker 前将会话取消信号绑定到对应语料库。
+func (a *GranularityAdapter) NewCorpusContext(ctx context.Context, phase *uint32) PairCorpus {
 	if a.Mode == ModeFunction {
-		return NewCorpusFunc(phase)
+		corpus := NewCorpusFunc(phase)
+		corpus.setContext(ctx)
+		return corpus
 	}
-	return NewCorpusGort(phase)
+	corpus := NewCorpusGort(phase)
+	corpus.setContext(ctx)
+	return corpus
 }
 
 // GetAdapter 返回给定模式的 GranularityAdapter。
@@ -62,42 +91,70 @@ func functionAdapter() *GranularityAdapter {
 // --- 解析器包装：将具体解析函数适配为 PairParser/EdgeParser 签名 ---
 
 func wrapGortPairParser(stderr string) ([]ConcurrentPair, []*feedback.OpInfo, error) {
-	gortPairs, ops, err := feedback.ParseGortPairs(stderr)
+	return wrapGortPairParserContext(context.Background(), stderr)
+}
+
+func wrapGortPairParserContext(ctx context.Context, stderr string) ([]ConcurrentPair, []*feedback.OpInfo, error) {
+	gortPairs, ops, err := feedback.ParseGortPairsContext(ctx, stderr)
 	if err != nil {
 		return nil, nil, err
 	}
 	pairs := make([]ConcurrentPair, len(gortPairs))
 	for i, p := range gortPairs {
+		if err := ctx.Err(); err != nil {
+			return pairs[:i], ops, err
+		}
 		pairs[i] = p
 	}
 	return pairs, ops, nil
 }
 
 func wrapGortEdgeParser(stderr string) ([]TopologyEdge, error) {
-	gortEdges, err := feedback.ParseGortEdges(stderr)
+	return wrapGortEdgeParserContext(context.Background(), stderr)
+}
+
+func wrapGortEdgeParserContext(ctx context.Context, stderr string) ([]TopologyEdge, error) {
+	gortEdges, err := feedback.ParseGortEdgesContext(ctx, stderr)
 	edges := make([]TopologyEdge, len(gortEdges))
 	for i, e := range gortEdges {
+		if err := ctx.Err(); err != nil {
+			return edges[:i], err
+		}
 		edges[i] = e
 	}
 	return edges, err
 }
 
 func wrapFuncPairParser(stderr string) ([]ConcurrentPair, []*feedback.OpInfo, error) {
-	funcPairs, ops, err := feedback.ParseStdPairs(stderr)
+	return wrapFuncPairParserContext(context.Background(), stderr)
+}
+
+func wrapFuncPairParserContext(ctx context.Context, stderr string) ([]ConcurrentPair, []*feedback.OpInfo, error) {
+	funcPairs, ops, err := feedback.ParseStdPairsContext(ctx, stderr)
 	if err != nil {
 		return nil, nil, err
 	}
 	pairs := make([]ConcurrentPair, len(funcPairs))
 	for i, p := range funcPairs {
+		if err := ctx.Err(); err != nil {
+			return pairs[:i], ops, err
+		}
 		pairs[i] = p
 	}
 	return pairs, ops, nil
 }
 
 func wrapFuncEdgeParser(stderr string) ([]TopologyEdge, error) {
-	funcEdges, err := feedback.ParseFuncEdges(stderr)
+	return wrapFuncEdgeParserContext(context.Background(), stderr)
+}
+
+func wrapFuncEdgeParserContext(ctx context.Context, stderr string) ([]TopologyEdge, error) {
+	funcEdges, err := feedback.ParseFuncEdgesContext(ctx, stderr)
 	edges := make([]TopologyEdge, len(funcEdges))
 	for i, e := range funcEdges {
+		if err := ctx.Err(); err != nil {
+			return edges[:i], err
+		}
 		edges[i] = e
 	}
 	return edges, err

@@ -1,6 +1,7 @@
 package bug
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"path/filepath"
@@ -50,10 +51,19 @@ func (a raceAccess) String() string {
 // 两个输出流都会被检查，因为 Go 可能根据二进制文件的启动方式，
 // 将测试输出和诊断信息写入不同的描述符（stderr/stdout）。
 func Parse(stdout, stderr string) []Event {
+	return ParseContext(context.Background(), stdout, stderr)
+}
+
+// ParseContext 与 Parse 使用相同的分类、签名与去重规则。
+// 取消只中断尚未完成的报告扫描，已经完整解析的事件仍被保留。
+func ParseContext(ctx context.Context, stdout, stderr string) []Event {
 	seen := make(map[string]struct{})
 	var events []Event
 	for _, stream := range []string{stdout, stderr} {
-		for _, event := range parseStream(stream) {
+		if ctx.Err() != nil {
+			break
+		}
+		for _, event := range parseStreamContext(ctx, stream) {
 			key := string(event.Kind) + "\x00" + event.Signature
 			if _, ok := seen[key]; ok {
 				continue
@@ -66,23 +76,43 @@ func Parse(stdout, stderr string) []Event {
 }
 
 func parseStream(stream string) []Event {
+	return parseStreamContext(context.Background(), stream)
+}
+
+func parseStreamContext(ctx context.Context, stream string) []Event {
+	if ctx.Err() != nil {
+		return nil
+	}
 	stream = normalizeNewlines(stream)
+	if ctx.Err() != nil {
+		return nil
+	}
 	lines := strings.Split(stream, "\n")
 	var events []Event
-	events = append(events, parseRaceEvents(lines)...)
-	events = append(events, parseCrashEvents(lines)...)
+	events = append(events, parseRaceEventsContext(ctx, lines)...)
+	events = append(events, parseCrashEventsContext(ctx, lines)...)
 	return events
 }
 
 func parseRaceEvents(lines []string) []Event {
+	return parseRaceEventsContext(context.Background(), lines)
+}
+
+func parseRaceEventsContext(ctx context.Context, lines []string) []Event {
 	var events []Event
 	for i := 0; i < len(lines); i++ {
+		if ctx.Err() != nil {
+			return events
+		}
 		if strings.TrimSpace(lines[i]) != raceMarker {
 			continue
 		}
 
 		end := len(lines)
 		for j := i + 1; j < len(lines); j++ {
+			if ctx.Err() != nil {
+				return events
+			}
 			trimmed := strings.TrimSpace(lines[j])
 			if trimmed == raceMarker {
 				end = j
@@ -94,15 +124,29 @@ func parseRaceEvents(lines []string) []Event {
 			}
 		}
 		block := lines[i:end]
-		events = append(events, newRaceEvent(block))
+		event := newRaceEventContext(ctx, block)
+		if ctx.Err() != nil {
+			return events
+		}
+		events = append(events, event)
 		i = end - 1
 	}
 	return events
 }
 
 func newRaceEvent(block []string) Event {
-	accesses := parseRaceAccesses(block)
+	return newRaceEventContext(context.Background(), block)
+}
+
+func newRaceEventContext(ctx context.Context, block []string) Event {
+	accesses := parseRaceAccessesContext(ctx, block)
+	if ctx.Err() != nil {
+		return Event{}
+	}
 	report := strings.TrimSpace(strings.Join(block, "\n"))
+	if ctx.Err() != nil {
+		return Event{}
+	}
 	if len(accesses) >= 2 {
 		items := []string{accesses[0].String(), accesses[1].String()}
 		sort.Strings(items)
@@ -115,7 +159,10 @@ func newRaceEvent(block []string) Event {
 		}
 	}
 
-	normalized := normalizeDynamicText(report)
+	normalized := normalizeDynamicTextContext(ctx, report)
+	if ctx.Err() != nil {
+		return Event{}
+	}
 	return Event{
 		Kind:      KindDataRace,
 		Signature: signature(string(KindDataRace) + "\n" + normalized),
@@ -125,8 +172,15 @@ func newRaceEvent(block []string) Event {
 }
 
 func parseRaceAccesses(block []string) []raceAccess {
+	return parseRaceAccessesContext(context.Background(), block)
+}
+
+func parseRaceAccessesContext(ctx context.Context, block []string) []raceAccess {
 	var accesses []raceAccess
 	for i := 0; i < len(block); i++ {
+		if ctx.Err() != nil {
+			return accesses
+		}
 		match := accessHeaderRE.FindStringSubmatch(strings.TrimSpace(block[i]))
 		if match == nil {
 			continue
@@ -134,13 +188,16 @@ func parseRaceAccesses(block []string) []raceAccess {
 
 		end := len(block)
 		for j := i + 1; j < len(block); j++ {
+			if ctx.Err() != nil {
+				return accesses
+			}
 			trimmed := strings.TrimSpace(block[j])
 			if accessHeaderRE.MatchString(trimmed) || strings.HasPrefix(trimmed, "Goroutine ") || trimmed == "==================" {
 				end = j
 				break
 			}
 		}
-		if frame, ok := firstApplicationFrame(block, i+1, end); ok {
+		if frame, ok := firstApplicationFrameContext(ctx, block, i+1, end); ok {
 			accesses = append(accesses, raceAccess{kind: match[1], frame: frame})
 		}
 		i = end - 1
@@ -152,6 +209,10 @@ func parseRaceAccesses(block []string) []raceAccess {
 }
 
 func parseCrashEvents(lines []string) []Event {
+	return parseCrashEventsContext(context.Background(), lines)
+}
+
+func parseCrashEventsContext(ctx context.Context, lines []string) []Event {
 	type candidate struct {
 		event    Event
 		identity string
@@ -161,36 +222,50 @@ func parseCrashEvents(lines []string) []Event {
 	var candidates []candidate
 	framedIdentities := make(map[string]struct{})
 	for i, line := range lines {
+		if ctx.Err() != nil {
+			break
+		}
 		headerKind, message, ok := parseCrashHeader(line)
 		if !ok {
 			continue
 		}
 		kind := classifyCrash(headerKind, message)
-		reportEnd := crashReportEnd(lines, i+1, message)
+		reportEnd := crashReportEndContext(ctx, lines, i+1, message)
+		if ctx.Err() != nil {
+			break
+		}
 		// A nil receiver alone cannot distinguish a race from a test dependency.
-		frame, hasFrame := firstCrashApplicationFrame(lines, i+1, message)
+		frame, hasFrame := firstCrashApplicationFrameContext(ctx, lines, i+1, message)
+		if ctx.Err() != nil {
+			break
+		}
 		key := string(kind) + "\n" + message
 		if hasFrame {
 			key += "\n" + frame.String()
 		}
 		sig := signature(key)
 		identity := string(kind) + "\x00" + message
+
+		report := strings.TrimSpace(strings.Join(lines[i:reportEnd], "\n"))
+		if ctx.Err() != nil {
+			break
+		}
 		if hasFrame {
 			framedIdentities[identity] = struct{}{}
 		}
-
 		candidates = append(candidates, candidate{
 			event: Event{
 				Kind:      kind,
 				Signature: sig,
 				Message:   message,
-				Report:    strings.TrimSpace(strings.Join(lines[i:reportEnd], "\n")),
+				Report:    report,
 			},
 			identity: identity,
 			hasFrame: hasFrame,
 		})
 	}
 
+	// 只整理已经完成的候选；不再扫描输出，避免取消丢失已有报告。
 	seen := make(map[string]struct{})
 	events := make([]Event, 0, len(candidates))
 	for _, candidate := range candidates {
@@ -255,12 +330,23 @@ func classifyCrash(headerKind Kind, message string) Kind {
 }
 
 func firstCrashApplicationFrame(lines []string, start int, message string) (stackFrame, bool) {
-	end := crashReportEnd(lines, start, message)
-	return firstApplicationFrame(lines, start, end)
+	return firstCrashApplicationFrameContext(context.Background(), lines, start, message)
+}
+
+func firstCrashApplicationFrameContext(ctx context.Context, lines []string, start int, message string) (stackFrame, bool) {
+	end := crashReportEndContext(ctx, lines, start, message)
+	return firstApplicationFrameContext(ctx, lines, start, end)
 }
 
 func crashReportEnd(lines []string, start int, message string) int {
+	return crashReportEndContext(context.Background(), lines, start, message)
+}
+
+func crashReportEndContext(ctx context.Context, lines []string, start int, message string) int {
 	for i := start; i < len(lines); i++ {
+		if ctx.Err() != nil {
+			return i
+		}
 		trimmed := strings.TrimSpace(lines[i])
 		if trimmed == raceMarker || trimmed == "==================" || strings.HasPrefix(trimmed, "FAIL\t") || strings.HasPrefix(trimmed, "--- FAIL:") || strings.HasPrefix(trimmed, "----------------------------------------") {
 			return i
@@ -274,8 +360,15 @@ func crashReportEnd(lines []string, start int, message string) int {
 }
 
 func firstApplicationFrame(lines []string, start, end int) (stackFrame, bool) {
+	return firstApplicationFrameContext(context.Background(), lines, start, end)
+}
+
+func firstApplicationFrameContext(ctx context.Context, lines []string, start, end int) (stackFrame, bool) {
 	var previous string
 	for i := start; i < end; i++ {
+		if ctx.Err() != nil {
+			return stackFrame{}, false
+		}
 		trimmed := strings.TrimSpace(lines[i])
 		match := fileLineRE.FindStringSubmatch(trimmed)
 		if match == nil {
@@ -351,11 +444,27 @@ func isApplicationFrame(frame stackFrame) bool {
 }
 
 func normalizeDynamicText(text string) string {
+	return normalizeDynamicTextContext(context.Background(), text)
+}
+
+func normalizeDynamicTextContext(ctx context.Context, text string) string {
+	if ctx.Err() != nil {
+		return ""
+	}
 	text = normalizeNewlines(text)
+	if ctx.Err() != nil {
+		return ""
+	}
 	text = hexValueRE.ReplaceAllString(text, "0x?")
+	if ctx.Err() != nil {
+		return ""
+	}
 	text = goroutineIDRE.ReplaceAllString(text, "goroutine ?")
 	lines := strings.Split(text, "\n")
 	for i := range lines {
+		if ctx.Err() != nil {
+			return ""
+		}
 		lines[i] = strings.TrimSpace(spaceRE.ReplaceAllString(lines[i], " "))
 	}
 	return strings.TrimSpace(strings.Join(lines, "\n"))
