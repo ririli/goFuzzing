@@ -67,6 +67,7 @@ fuzz 与原生 race 基线统一按下述参数取值，beego、grpc 均按此�
 - 25min 闸仍会截断慢包：beego 的 `task`、`client/httplib/mock`、`server/web/session/ssdb`，etcd 的 `tests/v3/integration`、`integration/clientv3`、`integration/clientv3/connectivity`、`integration/clientv3/lease`（后 4 个各跑满 26min 仍未完成 30 轮）都没跑满，检出数属**欠采样**，成表时要注明；截断还会附带假 panic，统计真实 panic 前先剔除 `panic: test timed out`。
 - **已定口径：被 25min 闸截断的包不放大 timeout 重跑**（2026-09-29 决定）。为几个包单开 60min 闸会破坏「全项目统一 c30/25min」的可比性，成本也不成比例；处理方式是成表时标欠采样或直接排除，并在正文写明这些包的 0 检出不能作为「无竞争」的证据。
 - grpc 原始副本按整份（7 个 module、151 个含测试包）跑，而 fuzz 侧只在根模块插桩；对比时取 summary 表里的根模块行，别把嵌套 module 的成本算进同一栏。
+- **已定口径：不给 fuzz 长跑加「单二进制墙钟上限」这类兜底，也不为个别项目改参数**（2026-10-03 决定）。时间闸只有两层：单次执行 `--timeout 300`、单测试函数 `--fuzz-time 1800`。`bin/fuzz` 自身跑进纯 CPU 自旋（etcdF 的 `tests/integration` 实测 8.4 小时无子进程、无管道 IO、无产出）属工具侧缺陷，另案处理，不改队列脚本去迁就；处置方式就是按 `run_full.sh` 既有失败语义人工放行那一个进程（rc≠0 会记 failed、写 `.done` 并继续下一个二进制），成表时该包按欠采样标注。理由是工具要通用适配，给单个项目开特例参数会破坏跨项目可比性。
 
 - beego 的历史数据是在 `max=12`（48 进程）+ `MaxQuit=200` 下跑出来的，与新口径不同；跨项目对比要么重跑 beego，要么在结果表里分栏注明。
 
