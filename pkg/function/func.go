@@ -4,10 +4,9 @@
 package function
 
 import (
-	"fmt"
 	"os"
-	"runtime"
 	"time"
+	"toolkit/pkg/utils/goid"
 )
 
 var (
@@ -24,15 +23,7 @@ func init() {
 }
 
 // getGoroutineID 获取当前运行时goroutine ID（用于按 OS 协程维护调用栈）
-func getGoroutineID() int {
-	buf := make([]byte, 64)
-	n := runtime.Stack(buf, false)
-	var id int
-	if n > 0 {
-		fmt.Sscanf(string(buf[:n]), "goroutine %d", &id)
-	}
-	return id
-}
+func getGoroutineID() int { return goid.Current() }
 
 // Trace 函数级别入口hook，在函数入口以 defer Trace(funcID)() 形式调用，
 // 对标 goroutine.Enter/Exit：记录函数生命周期（参与并发重叠检测与调用边聚合）。
@@ -89,6 +80,14 @@ func Trace(funcID uint64) func() {
 // 对应 goroutine 粒度下"操作归属于所在协程"的语义。
 // funcID=0（主测试函数 EnterMain 压栈）不参与归属。
 func CurrentFuncStack() []uint64 {
+	// In goroutine mode no function hooks populate depth. Avoid a stack
+	// capture for every OP log while retaining the non-nil empty result.
+	tracker.mu.RLock()
+	empty := len(tracker.depth) == 0
+	tracker.mu.RUnlock()
+	if empty {
+		return []uint64{}
+	}
 	gid := getGoroutineID()
 	tracker.mu.RLock()
 	defer tracker.mu.RUnlock()

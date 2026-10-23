@@ -149,6 +149,7 @@ func (gt *GoroutineTracker) InferAdjacentPairs(observed []*GoroutinePairInfo) []
 	gt.mu.RLock()
 	defer gt.mu.RUnlock()
 
+	childViews := indexChildren(gt.childMap)
 	seen := make(map[string]bool)
 	var pairs []*GoroutinePairInfo
 
@@ -156,7 +157,8 @@ func (gt *GoroutineTracker) InferAdjacentPairs(observed []*GoroutinePairInfo) []
 		// === 向下：查子节点 ===
 
 		// A 的子与 B
-		for _, child := range gt.childMap[pair.Gid1] {
+		for _, entry := range childViews[pair.Gid1] {
+			child := entry.id
 			if child == pair.Gid2 {
 				continue // 排除 (B, B) 自配对
 			}
@@ -174,7 +176,8 @@ func (gt *GoroutineTracker) InferAdjacentPairs(observed []*GoroutinePairInfo) []
 		}
 
 		// B 的子与 A
-		for _, child := range gt.childMap[pair.Gid2] {
+		for _, entry := range childViews[pair.Gid2] {
+			child := entry.id
 			if child == pair.Gid1 {
 				continue
 			}
@@ -234,27 +237,29 @@ func (gt *GoroutineTracker) InferAdjacentPairs(observed []*GoroutinePairInfo) []
 func (gt *GoroutineTracker) InferAllSiblingPairs() []*GoroutinePairInfo {
 	gt.mu.RLock()
 	defer gt.mu.RUnlock()
-
 	seen := make(map[string]bool)
 	var pairs []*GoroutinePairInfo
-
-	for _, children := range gt.childMap {
-		if len(children) < 2 {
-			continue
+	add := func(first, second uint64) {
+		key := pairKeyAdj(first, second)
+		if !seen[key] {
+			seen[key] = true
+			pairs = append(pairs, &GoroutinePairInfo{Gid1: first, Gid2: second, Confidence: 0.5, SourceType: "inferred_sibling"})
 		}
-		for i := 0; i < len(children); i++ {
-			for j := i + 1; j < len(children); j++ {
-				key := pairKeyAdj(children[i], children[j])
-				if seen[key] {
-					continue
+	}
+	for _, children := range indexChildren(gt.childMap) {
+		for i, first := range children {
+			repeated := first.second
+			for _, second := range children[i+1:] {
+				// Preserve even the old self-pair output for repeated static
+				// children, at its original first-occurrence position.
+				if repeated >= 0 && repeated < second.first {
+					add(first.id, first.id)
+					repeated = -1
 				}
-				seen[key] = true
-				pairs = append(pairs, &GoroutinePairInfo{
-					Gid1:       children[i],
-					Gid2:       children[j],
-					Confidence: 0.5,
-					SourceType: "inferred_sibling",
-				})
+				add(first.id, second.id)
+			}
+			if repeated >= 0 {
+				add(first.id, first.id)
 			}
 		}
 	}
@@ -268,13 +273,15 @@ func (gt *GoroutineTracker) InferSiblingAdjacentPairs(observed []*GoroutinePairI
 	gt.mu.RLock()
 	defer gt.mu.RUnlock()
 
+	childViews := indexChildren(gt.childMap)
 	seen := make(map[string]bool)
 	var pairs []*GoroutinePairInfo
 
 	for _, pair := range observed {
 		// 方向一：ga的兄弟 × gb
 		if parentA := gt.getParentGid(pair.Gid1); parentA != 0 {
-			for _, sib := range gt.childMap[parentA] {
+			for _, entry := range childViews[parentA] {
+				sib := entry.id
 				if sib == pair.Gid1 || sib == pair.Gid2 {
 					continue // 排除ga自身和gb，防止同父时产生自配对
 				}
@@ -294,7 +301,8 @@ func (gt *GoroutineTracker) InferSiblingAdjacentPairs(observed []*GoroutinePairI
 
 		// 方向二：ga × gb的兄弟
 		if parentB := gt.getParentGid(pair.Gid2); parentB != 0 {
-			for _, sib := range gt.childMap[parentB] {
+			for _, entry := range childViews[parentB] {
+				sib := entry.id
 				if sib == pair.Gid1 || sib == pair.Gid2 {
 					continue // 排除gb自身和ga，防止同父时产生自配对
 				}

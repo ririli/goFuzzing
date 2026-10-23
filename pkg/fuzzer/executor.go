@@ -41,6 +41,16 @@ var bufferPool = sync.Pool{
 	},
 }
 
+// This is a retention limit only; execution output remains unbounded.
+const maxPooledOutputCapacity = 1 << 20
+
+func recycleOutputBuffer(buffer *bytes.Buffer) {
+	if buffer.Cap() <= maxPooledOutputCapacity {
+		buffer.Reset()
+		bufferPool.Put(buffer)
+	}
+}
+
 func (e *Executor) Run(in Input) Output {
 	return e.RunContext(context.Background(), in)
 }
@@ -51,11 +61,8 @@ func (e *Executor) RunContext(parent context.Context, in Input) Output {
 	stdoutBuf := bufferPool.Get().(*bytes.Buffer)
 	stderrBuf := bufferPool.Get().(*bytes.Buffer)
 	defer func() {
-		// 重置并放回池中
-		stdoutBuf.Reset()
-		stderrBuf.Reset()
-		bufferPool.Put(stdoutBuf)
-		bufferPool.Put(stderrBuf)
+		recycleOutputBuffer(stdoutBuf)
+		recycleOutputBuffer(stderrBuf)
 	}()
 
 	// 2. 创建上下文：timeout<=0 表示不限单次执行时长

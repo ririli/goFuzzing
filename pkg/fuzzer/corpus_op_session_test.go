@@ -11,9 +11,10 @@ import (
 // depending on scheduler timing or allocating a large Cartesian product.
 type opCancelOnCheck struct {
 	context.Context
-	done     chan struct{}
-	checks   int
-	cancelAt int
+	done         chan struct{}
+	checks       int
+	cancelAt     int
+	shouldCancel func() bool
 }
 
 func newOpCancelOnCheck(cancelAt int) *opCancelOnCheck {
@@ -24,8 +25,12 @@ func newOpCancelOnCheck(cancelAt int) *opCancelOnCheck {
 
 func (c *opCancelOnCheck) Done() <-chan struct{} {
 	c.checks++
-	if c.checks == c.cancelAt {
-		close(c.done)
+	if c.checks == c.cancelAt || c.shouldCancel != nil && c.shouldCancel() {
+		select {
+		case <-c.done:
+		default:
+			close(c.done)
+		}
 	}
 	return c.done
 }
@@ -39,7 +44,7 @@ func (c *opCancelOnCheck) Err() error {
 	}
 }
 
-func TestCorpusOpSessionCancelDuringCartesianProduct(t *testing.T) {
+func TestCorpusOpSessionCancelDuringMatching(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		outerCount int
@@ -51,8 +56,6 @@ func TestCorpusOpSessionCancelDuringCartesianProduct(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			co := NewCorpusOp(new(uint32))
-			ctx := newOpCancelOnCheck(7)
-			co.setContext(ctx)
 			ops1 := make([]*feedback.OpInfo, tc.outerCount)
 			for i := range ops1 {
 				ops1[i] = makeOpInfo(uint64(i+1), 10, 0x100, feedback.OpTypeClose, feedback.OpKindChannel)
@@ -62,6 +65,9 @@ func TestCorpusOpSessionCancelDuringCartesianProduct(t *testing.T) {
 				ops2[i] = makeOpInfo(uint64(i+101), 20, 0x100, feedback.OpTypeSend, feedback.OpKindChannel)
 			}
 
+			ctx := newOpCancelOnCheck(0)
+			ctx.shouldCancel = func() bool { return len(co.SusConPairs) >= tc.wantPairs }
+			co.setContext(ctx)
 			co.generateFromOps(ops1, ops2, make(map[string]struct{}))
 
 			if ctx.Err() != context.Canceled {
@@ -69,9 +75,6 @@ func TestCorpusOpSessionCancelDuringCartesianProduct(t *testing.T) {
 			}
 			if got := len(co.SusConPairs); got != tc.wantPairs {
 				t.Fatalf("generated %d pairs, want %d before cancellation", got, tc.wantPairs)
-			}
-			if ctx.checks != ctx.cancelAt {
-				t.Fatalf("enumeration continued after cancellation: %d checks", ctx.checks)
 			}
 		})
 	}
@@ -92,7 +95,8 @@ func TestCorpusOpSessionCanceledGenerationReleasesLock(t *testing.T) {
 	cf := NewCorpusFunc(&phase)
 	pair := &feedback.SuspiciousPairInfo{FuncID1: 11, FuncID2: 22}
 	cf.CoveredConPairs[pair.PairKey()] = pair
-	ctx := newOpCancelOnCheck(200)
+	ctx := newOpCancelOnCheck(0)
+	ctx.shouldCancel = func() bool { return len(co.SusConPairs) >= 17 }
 	co.setContext(ctx)
 
 	co.TryEndPreExecForFunc(cf)

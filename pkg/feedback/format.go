@@ -30,8 +30,8 @@ func ParseSignalsContext(ctx context.Context, s string) (pairSignals, opSignals 
 	if ctx.Err() != nil {
 		return
 	}
-	lines := strings.Split(s, "\n")
-	for _, line := range lines {
+	lines := strings.SplitSeq(s, "\n")
+	for line := range lines {
 		if ctx.Err() != nil {
 			return
 		}
@@ -124,9 +124,9 @@ func ParseStdPairsContext(ctx context.Context, s string) ([]*SuspiciousPairInfo,
 	}
 
 	// 按行分割
-	lines := strings.Split(s, "\n")
+	lines := strings.SplitSeq(s, "\n")
 
-	for _, line := range lines {
+	for line := range lines {
 		if err := ctx.Err(); err != nil {
 			return results, ops, err
 		}
@@ -143,6 +143,9 @@ func ParseStdPairsContext(ctx context.Context, s string) ([]*SuspiciousPairInfo,
 			continue
 		}
 
+		if !strings.HasPrefix(line, "[COVERED]") && !strings.HasPrefix(line, "[SUSPECT]") {
+			continue
+		}
 		pair, err := parseSinglePair(line)
 		if err != nil {
 			// 跳过无法解析的行
@@ -358,9 +361,9 @@ func ParseGortPairsContext(ctx context.Context, s string) ([]*GortPairInfo, []*O
 		return results, ops, err
 	}
 
-	lines := strings.Split(s, "\n")
+	lines := strings.SplitSeq(s, "\n")
 
-	for _, line := range lines {
+	for line := range lines {
 		if err := ctx.Err(); err != nil {
 			return results, ops, err
 		}
@@ -376,6 +379,9 @@ func ParseGortPairsContext(ctx context.Context, s string) ([]*GortPairInfo, []*O
 			continue
 		}
 
+		if !strings.HasPrefix(line, "[COVERED]") && !strings.HasPrefix(line, "[SUSPECT]") {
+			continue
+		}
 		pair, err := parseGortPair(line)
 		if err != nil {
 			continue
@@ -400,7 +406,9 @@ func ParseGortEdgesContext(ctx context.Context, s string) ([]*GortEdge, error) {
 		return edges, err
 	}
 
-	for lineNumber, line := range strings.Split(s, "\n") {
+	lineNumber := 0
+	for line := range strings.SplitSeq(s, "\n") {
+		lineNumber++
 		if err := ctx.Err(); err != nil {
 			return edges, err
 		}
@@ -413,7 +421,7 @@ func ParseGortEdgesContext(ctx context.Context, s string) ([]*GortEdge, error) {
 		var edge GortEdge
 		if err := json.Unmarshal([]byte(payload), &edge); err != nil {
 			if firstErr == nil {
-				firstErr = fmt.Errorf("parse goroutine edge on line %d: %w", lineNumber+1, err)
+				firstErr = fmt.Errorf("parse goroutine edge on line %d: %w", lineNumber, err)
 			}
 			continue
 		}
@@ -439,7 +447,9 @@ func ParseFuncEdgesContext(ctx context.Context, s string) ([]*FuncEdge, error) {
 		return edges, err
 	}
 
-	for lineNumber, line := range strings.Split(s, "\n") {
+	lineNumber := 0
+	for line := range strings.SplitSeq(s, "\n") {
+		lineNumber++
 		if err := ctx.Err(); err != nil {
 			return edges, err
 		}
@@ -452,7 +462,7 @@ func ParseFuncEdgesContext(ctx context.Context, s string) ([]*FuncEdge, error) {
 		var edge FuncEdge
 		if err := json.Unmarshal([]byte(payload), &edge); err != nil {
 			if firstErr == nil {
-				firstErr = fmt.Errorf("parse function edge on line %d: %w", lineNumber+1, err)
+				firstErr = fmt.Errorf("parse function edge on line %d: %w", lineNumber, err)
 			}
 			continue
 		}

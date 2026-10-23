@@ -21,6 +21,9 @@ type completion struct {
 }
 
 func operationCompletion(id uint64) *completion {
+	if value, ok := event.Load(id); ok {
+		return value.(*completion)
+	}
 	value, _ := event.LoadOrStore(id, &completion{done: make(chan struct{})})
 	return value.(*completion)
 }

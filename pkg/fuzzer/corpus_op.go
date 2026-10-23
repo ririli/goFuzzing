@@ -169,65 +169,19 @@ func opSignalKey(preID, nextID uint64) string {
 // generateFromOps 从两组操作生成危险 OpPair（内部辅助函数）
 // caller 负责持有 co.mu 写锁
 func (co *CorpusOp) generateFromOps(ops1, ops2 []*feedback.OpInfo, seen map[string]struct{}) {
-	for _, op1 := range ops1 {
-		if co.canceled() {
-			return
-		}
-		for _, op2 := range ops2 {
-			if co.canceled() {
-				return
-			}
-			// 双向匹配：op1→op2 和 op2→op1
-			// select 中的操作无 BF 钩子，只能做 Op1（pre），不能做 Op2（next）
-			if !op2.IsSelect {
-				if opPair := feedback.MatchOpPair(op1, op2); opPair != nil {
-					key := opPairKey(opPair)
-					if _, exists := seen[key]; !exists {
-						seen[key] = struct{}{}
-						co.SusConPairs[key] = opPair
-					}
-				}
-			}
-			if !op1.IsSelect {
-				if opPair := feedback.MatchOpPair(op2, op1); opPair != nil {
-					key := opPairKey(opPair)
-					if _, exists := seen[key]; !exists {
-						seen[key] = struct{}{}
-						co.SusConPairs[key] = opPair
-					}
-				}
-			}
-		}
+	group, ok := co.groupOps(ops2)
+	if ok {
+		co.generateFromGroupedOps(ops1, group, seen)
 	}
 }
 
-// generateFromPair 从单个 goroutine 对生成危险 OpPair（gid 链路）
-// caller 负责持有 co.mu 写锁
+// Standalone entry points share the same matching rules as batch generation.
 func (co *CorpusOp) generateFromPair(pair *feedback.GortPairInfo, seen map[string]struct{}) {
-	ops1 := co.getOpsByGid(pair.Gid1)
-	if co.canceled() {
-		return
-	}
-	ops2 := co.getOpsByGid(pair.Gid2)
-	if co.canceled() {
-		return
-	}
-	co.generateFromOps(ops1, ops2, seen)
+	co.generateFromGortGroups(pair, seen, make(map[uint64]*opGroup))
 }
 
-// generateFromFuncPair 从单个函数对生成危险 OpPair（funcID 链路）
-// 语义对齐 goroutine 链路：操作归属于函数动态范围（调用栈）而非仅函数自身
-// caller 负责持有 co.mu 写锁
 func (co *CorpusOp) generateFromFuncPair(pair *feedback.SuspiciousPairInfo, seen map[string]struct{}) {
-	ops1 := co.getOpsByFunc(pair.FuncID1)
-	if co.canceled() {
-		return
-	}
-	ops2 := co.getOpsByFunc(pair.FuncID2)
-	if co.canceled() {
-		return
-	}
-	co.generateFromOps(ops1, ops2, seen)
+	co.generateFromFuncGroups(pair, seen, make(map[uint64]*opGroup))
 }
 
 // TryEndPreExec goroutine预执行结束时，一次性从 covered goroutine 对生成全部 OP 对
@@ -251,12 +205,13 @@ func (co *CorpusOp) TryEndPreExec(cg *CorpusGort) {
 		return
 	}
 	seen := make(map[string]struct{})
+	groups := make(map[uint64]*opGroup)
 	for _, pair := range covered {
 		if co.canceled() {
 			return
 		}
 		if pair != nil {
-			co.generateFromPair(pair, seen)
+			co.generateFromGortGroups(pair, seen, groups)
 		}
 	}
 
@@ -294,12 +249,13 @@ func (co *CorpusOp) TryEndPreExecForFunc(cf *CorpusFunc) {
 		return
 	}
 	seen := make(map[string]struct{})
+	groups := make(map[uint64]*opGroup)
 	for _, pair := range covered {
 		if co.canceled() {
 			return
 		}
 		if pair != nil {
-			co.generateFromFuncPair(pair, seen)
+			co.generateFromFuncGroups(pair, seen, groups)
 		}
 	}
 
@@ -362,6 +318,7 @@ func (co *CorpusOp) OnGortCovered(pairs []*feedback.GortPairInfo) {
 	}
 
 	seen := make(map[string]struct{})
+	groups := make(map[uint64]*opGroup)
 	for _, pair := range pairs {
 		if co.canceled() {
 			return
@@ -369,7 +326,7 @@ func (co *CorpusOp) OnGortCovered(pairs []*feedback.GortPairInfo) {
 		if pair == nil {
 			continue
 		}
-		co.generateFromPair(pair, seen)
+		co.generateFromGortGroups(pair, seen, groups)
 	}
 	if co.canceled() {
 		return
@@ -400,6 +357,7 @@ func (co *CorpusOp) OnFuncCovered(pairs []*feedback.SuspiciousPairInfo) {
 	}
 
 	seen := make(map[string]struct{})
+	groups := make(map[uint64]*opGroup)
 	for _, pair := range pairs {
 		if co.canceled() {
 			return
@@ -407,7 +365,7 @@ func (co *CorpusOp) OnFuncCovered(pairs []*feedback.SuspiciousPairInfo) {
 		if pair == nil {
 			continue
 		}
-		co.generateFromFuncPair(pair, seen)
+		co.generateFromFuncGroups(pair, seen, groups)
 	}
 	if co.canceled() {
 		return
@@ -435,19 +393,20 @@ func (co *CorpusOp) RefillTryPairs() {
 	}
 
 	type cand struct {
-		key  string
-		pair *feedback.OpPair
+		key   string
+		pair  *feedback.OpPair
+		score float64
 	}
 	candidates := make([]cand, 0, len(co.SusConPairs))
 	for key, pair := range co.SusConPairs {
 		if co.canceled() {
 			return
 		}
-		candidates = append(candidates, cand{key, pair})
+		candidates = append(candidates, cand{key, pair, co.opScore(key)})
 	}
 
 	if !co.sort(candidates, func(i, j int) bool {
-		return co.opScore(candidates[i].key) > co.opScore(candidates[j].key)
+		return candidates[i].score > candidates[j].score
 	}) {
 		return
 	}

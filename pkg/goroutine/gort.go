@@ -1,11 +1,10 @@
 package goroutine
 
 import (
-	"fmt"
 	"os"
-	"runtime"
 	"sync"
 	"time"
+	"toolkit/pkg/utils/goid"
 )
 
 var (
@@ -38,15 +37,7 @@ func CurrentGid() uint64 {
 }
 
 // getCurrentGoroutineID 获取当前运行时goroutine ID
-func getCurrentGoroutineID() int {
-	buf := make([]byte, 64)
-	n := runtime.Stack(buf, false)
-	var id int
-	if n > 0 {
-		fmt.Sscanf(string(buf[:n]), "goroutine %d", &id)
-	}
-	return id
-}
+func getCurrentGoroutineID() int { return goid.Current() }
 
 // EnterMain 记录主goroutine (gid=0) 的开始时间
 // 在生成的 TestXxx_1 包装函数开头调用
@@ -54,8 +45,9 @@ func EnterMain() {
 	if skipRecord {
 		return
 	}
-	gidMap.Store(getCurrentGoroutineID(), uint64(0))
-	tracker.EnterGoroutineWithParent(0, 0) // 主goroutine没有父goroutine
+	runtimeID := getCurrentGoroutineID()
+	gidMap.Store(runtimeID, uint64(0))
+	tracker.enterGoroutineWithParent(0, 0, runtimeID) // 主goroutine没有父goroutine
 }
 
 // ExitMain 记录主goroutine的结束时间
@@ -79,8 +71,9 @@ func Enter(gid uint64, parentGid uint64) {
 		return
 	}
 	// 存储当前OS goroutine → gid的映射
-	gidMap.Store(getCurrentGoroutineID(), gid)
-	tracker.EnterGoroutineWithParent(gid, parentGid)
+	runtimeID := getCurrentGoroutineID()
+	gidMap.Store(runtimeID, gid)
+	tracker.enterGoroutineWithParent(gid, parentGid, runtimeID)
 }
 
 // Exit goroutine级别出口hook，在go语句创建的goroutine结束时defer调用

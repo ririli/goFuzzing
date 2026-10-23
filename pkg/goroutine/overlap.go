@@ -46,12 +46,16 @@ func (gt *GoroutineTracker) EnterGoroutine(gid uint64) {
 
 // EnterGoroutineWithParent 记录goroutine开始并附带父goroutine ID
 func (gt *GoroutineTracker) EnterGoroutineWithParent(gid uint64, parentGid uint64) {
+	gt.enterGoroutineWithParent(gid, parentGid, getCurrentGoroutineID())
+}
+
+func (gt *GoroutineTracker) enterGoroutineWithParent(gid uint64, parentGid uint64, runtimeID int) {
 	gt.mu.Lock()
 	defer gt.mu.Unlock()
 
 	rec := &GoroutineRecord{
 		Gid:       gid,
-		GortID:    getCurrentGoroutineID(),
+		GortID:    runtimeID,
 		ParentGid: parentGid,
 		StartTime: time.Now().UnixNano(),
 	}

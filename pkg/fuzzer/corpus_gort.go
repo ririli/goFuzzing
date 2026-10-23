@@ -39,7 +39,8 @@ type CorpusGort struct {
 	prevPairTotal int    // 上一轮 pair + topology edge 总数
 	stableCount   int    // 连续不变轮数
 
-	phase *uint32 // 指向 cfg.Phase，预执行→fuzzing 转换时写入
+	topologyExpanded bool    // first search-stage edge update still expands the full pre-exec topology
+	phase            *uint32 // 指向 cfg.Phase，预执行→fuzzing 转换时写入
 }
 
 // NewCorpusGort 初始化CorpusGort
@@ -156,6 +157,11 @@ func (p *CorpusGort) AddPair(feedPair []*feedback.GortPairInfo) {
 	}
 	defer p.mu.Unlock()
 
+	indexes, ok := p.indexPairsLocked()
+	if !ok {
+		return
+	}
+
 	suspectsChanged := false
 	var newlyObserved []*feedback.GortPairInfo
 	for _, pair := range feedPair {
@@ -166,30 +172,27 @@ func (p *CorpusGort) AddPair(feedPair []*feedback.GortPairInfo) {
 			continue
 		}
 		key := feedback.GortPairKey(pair)
-		signalKey := gortSignalKey(pair.Gid1, pair.Gid2)
+		signalKey := unorderedPairIDs(pair.Gid1, pair.Gid2)
 		if pair.IsObserved {
-			if p.hasSignalPair(p.CoveredConPairs, signalKey) {
+			if len(indexes.covered.byIDs[signalKey]) > 0 {
 				continue
 			}
-			p.removeSignalPairs(p.SusConPairs, signalKey, p.pairTimeouts, p.TryPairs)
-			p.removeSignalPairs(p.InfeasiblePairs, signalKey, nil, nil)
+			indexes.suspects.remove(&p.sessionWork, signalKey, p.pairTimeouts, p.TryPairs)
+			indexes.infeasible.remove(&p.sessionWork, signalKey, nil, nil)
 			if p.canceled() {
 				return
 			}
-			p.CoveredConPairs[key] = pair
+			indexes.covered.add(key, pair)
 			newlyObserved = append(newlyObserved, pair)
 		} else {
-			if p.hasSignalPair(p.CoveredConPairs, signalKey) ||
-				p.hasSignalPair(p.InfeasiblePairs, signalKey) {
+			if len(indexes.covered.byIDs[signalKey]) > 0 ||
+				len(indexes.infeasible.byIDs[signalKey]) > 0 {
 				continue
 			}
 			found := false
-			for _, existing := range p.SusConPairs {
+			for _, existing := range indexes.suspects.byIDs[signalKey] {
 				if p.canceled() {
 					return
-				}
-				if existing == nil || gortSignalKey(existing.Gid1, existing.Gid2) != signalKey {
-					continue
 				}
 				found = true
 				if pair.Confidence > existing.Confidence {
@@ -202,7 +205,7 @@ func (p *CorpusGort) AddPair(feedPair []*feedback.GortPairInfo) {
 				if p.canceled() {
 					return
 				}
-				p.SusConPairs[key] = pair
+				indexes.suspects.add(key, pair)
 				suspectsChanged = true
 			}
 		}
@@ -213,7 +216,7 @@ func (p *CorpusGort) AddPair(feedPair []*feedback.GortPairInfo) {
 			if p.canceled() {
 				return
 			}
-			if p.inferFromAnchorLocked(pair) > 0 {
+			if p.inferFromAnchorIndexedLocked(indexes, pair) > 0 {
 				suspectsChanged = true
 			}
 		}
@@ -262,13 +265,18 @@ func (p *CorpusGort) AddGortEdges(edges []*feedback.GortEdge) int {
 		runHits[key] += edge.Count
 	}
 
+	changedParents := make(map[uint64]struct{})
 	newEdges := 0
+	endpoints := make(map[uint64]struct{})
 	for key, hits := range runHits {
 		if p.canceled() {
 			return 0
 		}
 		if _, exists := p.edgeHits[key]; !exists {
 			newEdges++
+			endpoints[key.parent] = struct{}{}
+			endpoints[key.child] = struct{}{}
+			changedParents[key.parent] = struct{}{}
 			if p.parents[key.child] == nil {
 				p.parents[key.child] = make(map[uint64]struct{})
 			}
@@ -282,8 +290,18 @@ func (p *CorpusGort) AddGortEdges(edges []*feedback.GortEdge) int {
 		p.edgeRuns[key]++
 	}
 
+	// Adding a child changes sibling expansion for every existing child of
+	// that parent, including when several new edges arrive in this batch.
+	for parent := range changedParents {
+		for child := range p.children[parent] {
+			if p.canceled() {
+				return 0
+			}
+			endpoints[child] = struct{}{}
+		}
+	}
 	if newEdges > 0 && atomic.LoadUint32(p.phase) == 1 {
-		p.inferFromAllCoveredLocked()
+		p.inferAfterEdgesLocked(endpoints)
 		p.RefillTryPairs()
 	}
 	return newEdges
@@ -331,43 +349,15 @@ func (p *CorpusGort) RefillTryPairs() {
 		return
 	}
 	p.TryPairs = make(map[string]*feedback.GortPairInfo)
-
-	if len(p.SusConPairs) == 0 {
+	candidates, ok := topPairs(&p.sessionWork, p.SusConPairs, p.selectNum, p.gortScore)
+	if !ok {
 		return
 	}
-
-	type cand struct {
-		key  string
-		pair *feedback.GortPairInfo
-	}
-	candidates := make([]cand, 0, len(p.SusConPairs))
-	for key, pair := range p.SusConPairs {
+	for _, candidate := range candidates {
 		if p.canceled() {
 			return
 		}
-		candidates = append(candidates, cand{key, pair})
-	}
-
-	if !p.sort(candidates, func(i, j int) bool {
-		iScore := p.gortScore(candidates[i].key)
-		jScore := p.gortScore(candidates[j].key)
-		if iScore == jScore {
-			return candidates[i].key < candidates[j].key
-		}
-		return iScore > jScore
-	}) {
-		return
-	}
-
-	n := p.selectNum
-	if n > len(candidates) {
-		n = len(candidates)
-	}
-	for i := 0; i < n; i++ {
-		if p.canceled() {
-			return
-		}
-		p.TryPairs[candidates[i].key] = candidates[i].pair
+		p.TryPairs[candidate.key] = candidate.pair
 	}
 }
 
@@ -431,7 +421,19 @@ func (p *CorpusGort) removeSignalPairs(
 // addInferredPairLocked 添加候选对，除非其无序 gid 对已被覆盖
 // 或已声明不可行。已有可疑对就地升级，
 // 使其调用位置键保持稳定。
+func (p *CorpusGort) indexPairsLocked() (*pairIndexes[*feedback.GortPairInfo], bool) {
+	return newPairIndexes(&p.sessionWork, p.CoveredConPairs, p.SusConPairs, p.InfeasiblePairs)
+}
+
 func (p *CorpusGort) addInferredPairLocked(gid1, gid2 uint64, confidence float64, sourceType string) bool {
+	indexes, ok := p.indexPairsLocked()
+	if !ok {
+		return false
+	}
+	return p.addInferredPairIndexedLocked(indexes, gid1, gid2, confidence, sourceType)
+}
+
+func (p *CorpusGort) addInferredPairIndexedLocked(indexes *pairIndexes[*feedback.GortPairInfo], gid1, gid2 uint64, confidence float64, sourceType string) bool {
 	if p.canceled() {
 		return false
 	}
@@ -439,19 +441,16 @@ func (p *CorpusGort) addInferredPairLocked(gid1, gid2 uint64, confidence float64
 		return false
 	}
 
-	signalKey := gortSignalKey(gid1, gid2)
-	if p.hasSignalPair(p.CoveredConPairs, signalKey) || p.hasSignalPair(p.InfeasiblePairs, signalKey) {
+	signalKey := unorderedPairIDs(gid1, gid2)
+	if len(indexes.covered.byIDs[signalKey]) > 0 || len(indexes.infeasible.byIDs[signalKey]) > 0 {
 		return false
 	}
 
 	found := false
 	changed := false
-	for _, pair := range p.SusConPairs {
+	for _, pair := range indexes.suspects.byIDs[signalKey] {
 		if p.canceled() {
 			return false
-		}
-		if pair == nil || gortSignalKey(pair.Gid1, pair.Gid2) != signalKey {
-			continue
 		}
 		found = true
 		if pair.Confidence < confidence {
@@ -477,11 +476,19 @@ func (p *CorpusGort) addInferredPairLocked(gid1, gid2 uint64, confidence float64
 		SourceType: sourceType,
 		IsObserved: false,
 	}
-	p.SusConPairs[feedback.GortPairKey(pair)] = pair
+	indexes.suspects.add(feedback.GortPairKey(pair), pair)
 	return true
 }
 
 func (p *CorpusGort) inferFromAnchorLocked(anchor *feedback.GortPairInfo) int {
+	indexes, ok := p.indexPairsLocked()
+	if !ok {
+		return 0
+	}
+	return p.inferFromAnchorIndexedLocked(indexes, anchor)
+}
+
+func (p *CorpusGort) inferFromAnchorIndexedLocked(indexes *pairIndexes[*feedback.GortPairInfo], anchor *feedback.GortPairInfo) int {
 	if p.canceled() {
 		return 0
 	}
@@ -495,7 +502,7 @@ func (p *CorpusGort) inferFromAnchorLocked(anchor *feedback.GortPairInfo) int {
 			if p.canceled() {
 				return
 			}
-			if p.addInferredPairLocked(parent, other, 0.5, "fuzz_inferred_adjacent") {
+			if p.addInferredPairIndexedLocked(indexes, parent, other, 0.5, "fuzz_inferred_adjacent") {
 				changed++
 			}
 			for sibling := range p.children[parent] {
@@ -505,7 +512,7 @@ func (p *CorpusGort) inferFromAnchorLocked(anchor *feedback.GortPairInfo) int {
 				if sibling == gid {
 					continue
 				}
-				if p.addInferredPairLocked(sibling, other, 0.5, "fuzz_inferred_sibling") {
+				if p.addInferredPairIndexedLocked(indexes, sibling, other, 0.5, "fuzz_inferred_sibling") {
 					changed++
 				}
 			}
@@ -514,7 +521,7 @@ func (p *CorpusGort) inferFromAnchorLocked(anchor *feedback.GortPairInfo) int {
 			if p.canceled() {
 				return
 			}
-			if p.addInferredPairLocked(child, other, 0.3, "fuzz_inferred_adjacent") {
+			if p.addInferredPairIndexedLocked(indexes, child, other, 0.3, "fuzz_inferred_adjacent") {
 				changed++
 			}
 		}
@@ -526,12 +533,16 @@ func (p *CorpusGort) inferFromAnchorLocked(anchor *feedback.GortPairInfo) int {
 }
 
 func (p *CorpusGort) inferFromAllCoveredLocked() int {
+	indexes, ok := p.indexPairsLocked()
+	if !ok {
+		return 0
+	}
 	changed := 0
 	for _, pair := range p.CoveredConPairs {
 		if p.canceled() {
 			return 0
 		}
-		changed += p.inferFromAnchorLocked(pair)
+		changed += p.inferFromAnchorIndexedLocked(indexes, pair)
 	}
 	return changed
 }
@@ -544,8 +555,13 @@ func (p *CorpusGort) ApplySignals(signals []*feedback.CoverageSignal) []*feedbac
 	}
 	defer p.mu.Unlock()
 
-	coveredSigKeys := make(map[string]struct{})
-	timeoutSigKeys := make(map[string]struct{})
+	indexes, ok := p.indexPairsLocked()
+	if !ok {
+		return nil
+	}
+
+	coveredSigKeys := make(map[pairIDs]struct{})
+	timeoutSigKeys := make(map[pairIDs]struct{})
 	for _, sig := range signals {
 		if p.canceled() {
 			return nil
@@ -556,7 +572,7 @@ func (p *CorpusGort) ApplySignals(signals []*feedback.CoverageSignal) []*feedbac
 		if sig.Kind != feedback.SignalPairCovered && sig.Kind != feedback.SignalPairTimeout {
 			continue
 		}
-		sk := gortSignalKey(sig.PreID, sig.NextID)
+		sk := unorderedPairIDs(sig.PreID, sig.NextID)
 		if sig.Success {
 			coveredSigKeys[sk] = struct{}{}
 		} else {
@@ -572,17 +588,15 @@ func (p *CorpusGort) ApplySignals(signals []*feedback.CoverageSignal) []*feedbac
 		if _, covered := coveredSigKeys[sk]; covered {
 			continue
 		}
-		for tryKey, tryPair := range p.SusConPairs {
+		for tryKey, tryPair := range indexes.suspects.byIDs[sk] {
 			if p.canceled() {
 				return nil
 			}
-			if gortSignalKey(tryPair.Gid1, tryPair.Gid2) != sk {
-				continue
-			}
 			p.pairTimeouts[tryKey]++
 			if p.pairTimeouts[tryKey] >= gortMaxTimeouts {
-				p.InfeasiblePairs[tryKey] = tryPair
+				indexes.infeasible.add(tryKey, tryPair)
 				delete(p.SusConPairs, tryKey)
+				delete(indexes.suspects.byIDs[sk], tryKey)
 				delete(p.pairTimeouts, tryKey)
 				fmt.Printf("[gort_signal] pair %v-%v|%s:%d-%s:%d infeasible after %d timeouts\n",
 					tryPair.Gid1, tryPair.Gid2,
@@ -595,12 +609,15 @@ func (p *CorpusGort) ApplySignals(signals []*feedback.CoverageSignal) []*feedbac
 
 	// Match pending candidates: another worker may have replaced TryPairs.
 	intersection := make(map[string]*feedback.GortPairInfo)
-	for tryKey, tryPair := range p.SusConPairs {
+	for sk := range coveredSigKeys {
 		if p.canceled() {
 			return nil
 		}
-		if _, ok := coveredSigKeys[gortSignalKey(tryPair.Gid1, tryPair.Gid2)]; ok {
-			intersection[tryKey] = tryPair
+		for key, pair := range indexes.suspects.byIDs[sk] {
+			if p.canceled() {
+				return nil
+			}
+			intersection[key] = pair
 		}
 	}
 
@@ -618,22 +635,48 @@ func (p *CorpusGort) ApplySignals(signals []*feedback.CoverageSignal) []*feedbac
 		pair.Confidence = 1.0
 		pair.IsObserved = true
 		pair.SourceType = "fuzz_verified"
-		signalKey := gortSignalKey(pair.Gid1, pair.Gid2)
-		p.removeSignalPairs(p.SusConPairs, signalKey, p.pairTimeouts, p.TryPairs)
-		p.removeSignalPairs(p.InfeasiblePairs, signalKey, nil, nil)
+		signalKey := unorderedPairIDs(pair.Gid1, pair.Gid2)
+		indexes.suspects.remove(&p.sessionWork, signalKey, p.pairTimeouts, p.TryPairs)
+		indexes.infeasible.remove(&p.sessionWork, signalKey, nil, nil)
 		if p.canceled() {
 			return nil
 		}
-		p.CoveredConPairs[key] = pair
+		indexes.covered.add(key, pair)
 		newlyCovered = append(newlyCovered, pair)
 	}
 	for _, pair := range newlyCovered {
 		if p.canceled() {
 			return nil
 		}
-		p.inferFromAnchorLocked(pair)
+		p.inferFromAnchorIndexedLocked(indexes, pair)
 	}
 
 	p.RefillTryPairs()
 	return newlyCovered
+}
+
+// The first edge update after pre-execution retains the original full
+// expansion (pre-execution itself does not expand the fuzzer-side topology).
+// Later updates only change neighbors of the affected endpoints.
+func (p *CorpusGort) inferAfterEdgesLocked(endpoints map[uint64]struct{}) {
+	indexes, ok := p.indexPairsLocked()
+	if !ok {
+		return
+	}
+	anchors := p.CoveredConPairs
+	if p.topologyExpanded {
+		anchors, ok = coveredAtEndpoints(&p.sessionWork, anchors, endpoints)
+		if !ok {
+			return
+		}
+	}
+	for _, pair := range anchors {
+		if p.canceled() {
+			return
+		}
+		p.inferFromAnchorIndexedLocked(indexes, pair)
+	}
+	if !p.canceled() {
+		p.topologyExpanded = true
+	}
 }
