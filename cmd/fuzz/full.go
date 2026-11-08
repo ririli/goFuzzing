@@ -145,6 +145,17 @@ func Full(path string, llevel string, feature string, maxworker int, timeout, rt
 			fmt.Printf("%v [%v/%v]\t%s", time.Now().String(), cnt+1, total, v)
 			cnt++
 			if cnt == total {
+				// A session can finish with group results still queued in logCh.
+				if testGroup != nil {
+					for {
+						select {
+						case line := <-logCh:
+							fmt.Printf("%v [WORKER] %s\n", time.Now().String(), line)
+						default:
+							return nil
+						}
+					}
+				}
 				return nil
 			}
 		case v := <-logCh:
