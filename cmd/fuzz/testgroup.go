@@ -64,5 +64,5 @@ func planTestGroup(bin, pattern string, mode fuzzer.GranularityMode, timeout int
 	if err := fuzzer.CheckTestGroup(bin, entry, members, mode, timeout); err != nil {
 		return nil, "", "", err
 	}
-	return append(tasks, entry), entry, members, nil
+	return append([]string{entry}, tasks...), entry, members, nil
 }
