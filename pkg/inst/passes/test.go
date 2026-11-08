@@ -6,8 +6,14 @@ import (
 	"go/format"
 	"go/parser"
 	"go/token"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"toolkit/pkg/inst"
+	"toolkit/pkg/testgroup"
+	"toolkit/pkg/utils/hash"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/tools/go/ast/astutil"
 )
@@ -18,6 +24,7 @@ type TestPass struct {
 	// 构造方必须先经 cmd.NormalizeGranularity（或等价的 fuzzer.ParseGranularity）归一化，
 	// 本 pass 内部仅对归一化后的值做精确比较。
 	Granularity string
+	groupTests  []string
 }
 
 var (
@@ -28,6 +35,7 @@ var (
 
 func (p *TestPass) Before(ctx *inst.InstContext) {
 	ctx.SetMetadata(TestNeedInst, false)
+	p.groupTests = nil
 }
 
 func (p *TestPass) After(ctx *inst.InstContext) {
@@ -41,6 +49,9 @@ func (p *TestPass) After(ctx *inst.InstContext) {
 		inst.AddImport(ctx.FS, ctx.AstFile, FuncImportName, FuncImportPath)
 	} else {
 		inst.AddImport(ctx.FS, ctx.AstFile, GortImportName, GortImportPath)
+	}
+	if len(p.groupTests) > 0 {
+		p.addGroupEntry(ctx)
 	}
 }
 
@@ -79,10 +90,49 @@ func (p *TestPass) GetPreApply(iCtx *inst.InstContext) func(*astutil.Cursor) boo
 				testDecl := p.genTestDecl(iCtx, name, concrete)
 				iCtx.AstFile.Decls = append(iCtx.AstFile.Decls, testDecl)
 				iCtx.SetMetadata(TestNeedInst, true)
+				next, _ := utf8.DecodeRuneInString(strings.TrimPrefix(name, "Test"))
+				if strings.HasSuffix(iCtx.File, "_test.go") && concrete.Recv == nil &&
+					concrete.Type.TypeParams.NumFields() == 0 && concrete.Type.Results.NumFields() == 0 &&
+					!unicode.IsLower(next) {
+					p.groupTests = append(p.groupTests, name)
+				}
 			}
 		}
 		return true
 	}
+}
+
+func (p *TestPass) addGroupEntry(ctx *inst.InstContext) {
+	const alias = "gopie_testgroup"
+	inst.AddImport(ctx.FS, ctx.AstFile, alias, "toolkit/pkg/testgroup")
+	registrations := make([]ast.Stmt, 0, len(p.groupTests))
+	for _, name := range p.groupTests {
+		registrations = append(registrations, NewArgCallExpr(alias, "Register", []ast.Expr{
+			&ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(name)}, ast.NewIdent(name),
+		}))
+	}
+	mode := "goroutine"
+	if p.Granularity == "function" {
+		mode = "function"
+	}
+	entry := testgroup.EntryPrefix + strconv.FormatUint(hash.Hash64(filepath.Base(ctx.File)), 16)
+	ctx.AstFile.Decls = append(ctx.AstFile.Decls,
+		&ast.FuncDecl{
+			Name: ast.NewIdent("init"),
+			Type: &ast.FuncType{Params: &ast.FieldList{}},
+			Body: &ast.BlockStmt{List: registrations},
+		},
+		&ast.FuncDecl{
+			Name: ast.NewIdent(entry),
+			Type: &ast.FuncType{Params: &ast.FieldList{List: []*ast.Field{{
+				Names: []*ast.Ident{ast.NewIdent("t")},
+				Type:  &ast.StarExpr{X: &ast.SelectorExpr{X: ast.NewIdent("testing"), Sel: ast.NewIdent("T")}},
+			}}}},
+			Body: &ast.BlockStmt{List: []ast.Stmt{NewArgCallExpr(alias, "Run", []ast.Expr{
+				ast.NewIdent("t"), &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(mode)},
+			})}},
+		},
+	)
 }
 
 func (p *TestPass) GetPostApply(iCtx *inst.InstContext) func(*astutil.Cursor) bool {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	_ "net/http/pprof"
-	"regexp"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,10 +16,27 @@ var (
 )
 
 type Monitor struct {
-	etimes int32
-	max    int32
-	doinit uint32
-	bugs   *bug.Set
+	etimes         int32
+	max            int32
+	doinit         uint32
+	bugs           *bug.Set
+	groupCompleted int
+	groupExecuted  int
+	groupFailed    int
+}
+
+// GroupStatus distinguishes an unobserved group from an oracle-clean run.
+func (m *Monitor) GroupStatus() string {
+	if m.groupFailed > 0 {
+		return "TEST_FAIL"
+	}
+	if m.groupExecuted > 0 {
+		return "PASS"
+	}
+	if m.groupCompleted > 0 {
+		return "NO_COVERAGE"
+	}
+	return "INCOMPLETE"
 }
 
 type RunContext struct {
@@ -60,13 +76,14 @@ func analyzeRunContext(session context.Context, ctx RunContext, executionID uint
 	}
 
 	evidence := bug.Evidence{
-		ExecutionID: executionID,
-		Mode:        "preexec",
-		Bin:         bin,
-		Fn:          fn,
-		PairCovered: coveredPairsContext(session, pairSignals),
-		OpCovered:   coveredPairsContext(session, opSignals),
-		Duration:    ctx.Out.Time,
+		ExecutionID:  executionID,
+		Mode:         "preexec",
+		Bin:          bin,
+		Fn:           fn,
+		GroupMembers: ctx.In.groupMembers,
+		PairCovered:  coveredPairsContext(session, pairSignals),
+		OpCovered:    coveredPairsContext(session, opSignals),
+		Duration:     ctx.Out.Time,
 	}
 	hasInput := false
 	if ctx.In.pairInput != nil && !ctx.In.pairInput.IsEmpty() {
@@ -270,14 +287,20 @@ func logBugFindingsContext(session context.Context, logCh chan<- string, wid uin
 				executionID, finding.event.Message))
 		}
 		if finding.isNew && finding.event.Report != "" {
-			sendMonitorLogContext(session, logCh, fmt.Sprintf("%s\t[ORACLE REPORT] kind=%s signature=%s\n%s",
-				time.Now().String(), finding.event.Kind, finding.event.Signature, finding.event.Report))
+			group := ""
+			if evidence := finding.record.Last; evidence.GroupMembers != "" {
+				group = fmt.Sprintf(" group_entry=%s group_members=%s", evidence.Fn, evidence.GroupMembers)
+			}
+			sendMonitorLogContext(session, logCh, fmt.Sprintf("%s\t[ORACLE REPORT] kind=%s signature=%s%s\n%s",
+				time.Now().String(), finding.event.Kind, finding.event.Signature, group, finding.event.Report))
 		}
 	}
 }
 
 func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	startTime := time.Now()
+	m.groupCompleted, m.groupExecuted, m.groupFailed = 0, 0, 0
+	var groupAttempts atomic.Int64
 	defer func() {
 		fmt.Printf("[FUZZER] %s elapsed: %.3fs, etimes=%d\n", cfg.Fn, time.Since(startTime).Seconds(), atomic.LoadInt32(&m.etimes))
 	}()
@@ -302,6 +325,11 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	defer func() {
 		stop()
 		workers.Wait()
+		if cfg.GroupMembers != "" {
+			attempts := groupAttempts.Load()
+			fmt.Printf("[TEST_GROUP_SUMMARY] entry=%s attempts=%d complete=%d all_skipped=%d incomplete=%d\n",
+				cfg.Fn, attempts, m.groupCompleted, m.groupCompleted-m.groupExecuted, attempts-int64(m.groupCompleted))
+		}
 	}()
 	quit := cfg.MaxQuit
 	dowork := func() {
@@ -322,9 +350,13 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 				pairInput:      pairInput,
 				tryOpPair:      opInput,
 				cmd:            cfg.Bin,
-				args:           []string{"-test.v", "-test.run", "^" + regexp.QuoteMeta(cfg.Fn) + "$"},
+				args:           testArgs(cfg.Fn),
 				timeout:        cfg.TimeOut,
 				recovertimeout: cfg.RecoverTimeOut,
+				groupMembers:   cfg.GroupMembers,
+			}
+			if in.groupMembers != "" {
+				groupAttempts.Add(1)
 			}
 			e := Executor{}
 			out := e.RunContext(session, in)
@@ -367,6 +399,23 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			return monitorResult(m.bugs)
 		}
 		executionID := uint64(atomic.AddInt32(&m.etimes, 1))
+		if cfg.GroupMembers != "" {
+			status, members := groupResult(ctx.Out.O)
+			if status == "complete" && ctx.Out.Err != nil {
+				status = "test_failed"
+			}
+			if status != "incomplete" {
+				m.groupCompleted++
+			}
+			if status == "complete" || status == "test_failed" {
+				m.groupExecuted++
+			}
+			if status == "test_failed" {
+				m.groupFailed++
+			}
+			sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("[TEST_GROUP_RESULT] entry=%s execution=%d status=%s members=%s",
+				cfg.Fn, executionID, status, members))
+		}
 		var inputc string
 
 		inputc = "empty chain"

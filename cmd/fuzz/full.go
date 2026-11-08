@@ -10,7 +10,7 @@ import (
 	"toolkit/pkg/fuzzer"
 )
 
-func Full(path string, llevel string, feature string, maxworker int, timeout, rtimeout, fuzztime int, granularity string, outDir string) {
+func Full(path string, llevel string, feature string, maxworker int, timeout, rtimeout, fuzztime int, granularity string, outDir string, testGroup *string) error {
 	if timeout == 0 {
 		timeout = 30
 	}
@@ -19,6 +19,24 @@ func Full(path string, llevel string, feature string, maxworker int, timeout, rt
 	}
 	if outDir == "" {
 		outDir = "gopieRes"
+	}
+	var groupTasks []string
+	var groupEntry, groupMembers string
+	mode := fuzzer.ParseGranularity(granularity)
+	if testGroup != nil {
+		if timeout < 0 {
+			return fmt.Errorf("--test-group requires a positive execution timeout")
+		}
+		var err error
+		path, err = filepath.Abs(path)
+		if err != nil {
+			return err
+		}
+		groupTasks, groupEntry, groupMembers, err = planTestGroup(path, *testGroup, mode, timeout)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("[TEST_GROUP] bin=%q entry=%s members=%s\n", path, groupEntry, groupMembers)
 	}
 	// fuzztime 不做 0→默认 归一化：0 表示"不限时"（与上方 timeout/rtimeout 的 0→默认 兜底语义相反，勿混淆）
 	startTime := time.Now()
@@ -50,14 +68,16 @@ func Full(path string, llevel string, feature string, maxworker int, timeout, rt
 
 	//bugset := bug.NewBugSet()
 
-	bins := cmd.ListFiles(path, cmd.IsExecutable)
-
 	// 将测试与 visitor 绑定到各二进制文件
 	total := 0
-	for _, bin := range bins {
-		tests := cmd.ListTests(bin)
-		bin2tests[bin] = tests
-		total += len(tests)
+	if testGroup != nil {
+		bin2tests[path], total = groupTasks, len(groupTasks)
+	} else {
+		for _, bin := range cmd.ListFiles(path, cmd.IsExecutable) {
+			tests := cmd.ListTests(bin)
+			bin2tests[bin] = tests
+			total += len(tests)
+		}
 	}
 
 	go func() {
@@ -70,6 +90,9 @@ func Full(path string, llevel string, feature string, maxworker int, timeout, rt
 				//cfg.BugSet = bugset
 				cfg.Bin = bin
 				cfg.Fn = test
+				if test == groupEntry {
+					cfg.GroupMembers = groupMembers
+				}
 				cfg.MaxWorker = 4
 				cfg.TimeOut = timeout
 				cfg.RecoverTimeOut = rtimeout
@@ -78,7 +101,7 @@ func Full(path string, llevel string, feature string, maxworker int, timeout, rt
 				cfg.MaxQuit = 32 // 连续无进展的执行次数上限
 				cfg.MaxExecution = 250
 				cfg.LogLevel = llevel
-				cfg.Granularity = fuzzer.ParseGranularity(granularity)
+				cfg.Granularity = mode
 				cfg.SharedBugs = sharedBugs
 				if feature == "mu" {
 					cfg.UseMutate = false
@@ -97,6 +120,8 @@ func Full(path string, llevel string, feature string, maxworker int, timeout, rt
 					var res string
 					if ok {
 						res = fmt.Sprintf("%s\tFAIL\t%s\n", cfg.Fn, detail[1])
+					} else if cfg.GroupMembers != "" {
+						res = fmt.Sprintf("%s\t%s\n", cfg.Fn, m.GroupStatus())
 					} else {
 						res = fmt.Sprintf("%s\tPASS\n", cfg.Fn)
 					}
@@ -111,7 +136,7 @@ func Full(path string, llevel string, feature string, maxworker int, timeout, rt
 	}()
 	if total == 0 {
 		fmt.Println("no tests found")
-		return
+		return nil
 	}
 	cnt := 0
 	for {
@@ -120,7 +145,7 @@ func Full(path string, llevel string, feature string, maxworker int, timeout, rt
 			fmt.Printf("%v [%v/%v]\t%s", time.Now().String(), cnt+1, total, v)
 			cnt++
 			if cnt == total {
-				return
+				return nil
 			}
 		case v := <-logCh:
 			fmt.Printf("%v [WORKER] %s\n", time.Now().String(), v)
@@ -169,8 +194,12 @@ func appendBugRecords(path string, records []bug.Record) error {
 
 	for i, rec := range records {
 		fmt.Fprintf(f, "======== %s #%d ========\n", rec.Kind, i+1)
-		fmt.Fprintf(f, "bin=%s test=%s count=%d associated=%d signature=%s\n",
+		fmt.Fprintf(f, "bin=%s test=%s count=%d associated=%d signature=%s",
 			rec.Last.Bin, rec.Last.Fn, rec.Count, rec.AssociatedCount, rec.Signature)
+		if rec.Last.GroupMembers != "" {
+			fmt.Fprintf(f, " group_members=%s", rec.Last.GroupMembers)
+		}
+		fmt.Fprintln(f)
 		fmt.Fprintf(f, "%s\n\n", rec.Report)
 	}
 	return nil

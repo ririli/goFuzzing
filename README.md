@@ -34,6 +34,20 @@ GoPie 是 Go 并发缺陷实验的研究原型，通过 AST 插桩 + 调度搜�
     ./bin/fuzz --task full --path path_of_test_binaries > xx.txt
     ~~~
 
+## 测试组
+
+如果多个顶层测试需要通过 `t.Parallel()` 共享进程状态，用新版插桩器在实验副本上插桩并重新构建测试二进制，再指定组成员：
+
+```bash
+./bin/fuzz --task full --path "$test_bin" \
+  --test-group '^TestParallelPredefinedRequest[1-5]$' \
+  --granularity goroutine --timeout 300 --fuzztime 1800 --recovertimeout 200
+```
+
+正则匹配原始测试名。匹配到的测试作为一个 fuzz 会话，每轮在同一新进程中以子测试运行。其他测试按原流程单独运行。组内并行仍受 Go 的 `test.parallel` 限制。
+
+批量运行时，给 `scripts/run_full.sh` 同时传入 `--test-group-bin <相对 bin-dir 的二进制路径>` 和 `--test-group <正则>`。分组批次使用独立结果目录，续跑沿用原分组参数及 `--resume`。
+
 ## 颗粒度模式
 
 `GoPie` 支持 goroutine 与 function 两种调度颗粒度：

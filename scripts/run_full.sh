@@ -15,6 +15,8 @@ Options:
   --timeout SECONDS         Per-execution timeout (default: 60)
   --fuzz-time SECONDS       Per-test fuzzing session limit (default: 0, unlimited)
   --recover-timeout SECONDS Recovery timeout (default: 200)
+  --test-group-bin PATH     Test binary path relative to --bin-dir
+  --test-group REGEX        Group matching tests in that binary (requires --test-group-bin)
   --resume                  Skip binaries that already have a completion marker in <out-dir>/.done
   -h, --help                Show this help
 EOF
@@ -26,6 +28,8 @@ granularity="goroutine"
 timeout_seconds=60
 fuzz_time_seconds=0
 recover_timeout_seconds=200
+group_bin=""
+group_pattern=""
 resume=false
 
 while (($# > 0)); do
@@ -36,6 +40,8 @@ while (($# > 0)); do
         --timeout) timeout_seconds=${2:?missing value for --timeout}; shift 2 ;;
         --fuzz-time) fuzz_time_seconds=${2:?missing value for --fuzz-time}; shift 2 ;;
         --recover-timeout) recover_timeout_seconds=${2:?missing value for --recover-timeout}; shift 2 ;;
+        --test-group-bin) group_bin=${2:?missing value for --test-group-bin}; shift 2 ;;
+        --test-group) group_pattern=${2:?missing value for --test-group}; shift 2 ;;
         --resume) resume=true; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -81,6 +87,42 @@ if ((${#bins[@]} == 0)); then
     exit 1
 fi
 
+group_config="$out_dir/.test-group-config"
+if [[ -n "$group_bin" && -z "$group_pattern" || -z "$group_bin" && -n "$group_pattern" ]]; then
+    echo "ERROR: --test-group-bin and --test-group must be supplied together" >&2
+    exit 2
+fi
+if [[ -n "$group_bin" ]]; then
+    found=false
+    for bin in "${bins[@]}"; do
+        if [[ "${bin#"$bin_dir"/}" == "$group_bin" ]]; then
+            found=true
+            break
+        fi
+    done
+    if ! $found; then
+        echo "ERROR: --test-group-bin did not match an executable in --bin-dir: $group_bin" >&2
+        exit 2
+    fi
+    printf -v config 'bin_dir=%q\nbinary=%q\npattern=%q\ngranularity=%q\ntimeout=%q\nfuzz_time=%q\nrecover_timeout=%q' \
+        "$bin_dir" "$group_bin" "$group_pattern" "$granularity" "$timeout_seconds" "$fuzz_time_seconds" "$recover_timeout_seconds"
+    if [[ -f "$group_config" ]]; then
+        if ! $resume || [[ $(cat -- "$group_config") != "$config" ]]; then
+            echo "ERROR: use --resume with the recorded test group configuration or choose a fresh --out-dir" >&2
+            exit 2
+        fi
+    elif [[ -n $(find "$out_dir" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+        echo "ERROR: grouped runs require a fresh --out-dir" >&2
+        exit 2
+    else
+        printf '%s\n' "$config" >"$group_config"
+    fi
+    printf 'Test group: %s %q\n' "$group_bin" "$group_pattern"
+elif [[ -f "$group_config" ]]; then
+    echo "ERROR: this result directory requires its recorded test group options" >&2
+    exit 2
+fi
+
 if $resume && [[ -f "$out_dir/PROJECT_COMPLETE" ]]; then
     echo "Already complete: $out_dir/PROJECT_COMPLETE"
     echo "All ${#bins[@]} binaries were processed in a previous run; drop PROJECT_COMPLETE to force a re-run."
@@ -123,6 +165,10 @@ for bin in "${bins[@]}"; do
     echo "[$index/${#bins[@]}] $relative -> $out_file"
 
     rc=0
+    group_args=()
+    if [[ "$relative" == "$group_bin" ]]; then
+        group_args=(--test-group "$group_pattern")
+    fi
     "$fuzz_bin" \
         --task full \
         --path "$bin" \
@@ -130,6 +176,7 @@ for bin in "${bins[@]}"; do
         --timeout "$timeout_seconds" \
         --fuzztime "$fuzz_time_seconds" \
         --recovertimeout "$recover_timeout_seconds" \
+        "${group_args[@]}" \
         --outdir "$out_dir" >"$out_file" 2>&1 || rc=$?
     if ((rc == 0)); then
         ok=$((ok + 1))

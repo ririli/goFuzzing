@@ -59,6 +59,8 @@ type Evidence struct {
 	// 用于跨测试聚合报告（allpanic/alldatarace）中的来源定位。
 	Bin string
 	Fn  string
+	// GroupMembers is the resolved JSON list for a group execution, if any.
+	GroupMembers string
 	// PairInput/PairCovered 为中性的并发对字段，
 	// goroutine 与 function 两种粒度共用。
 	PairInput   string

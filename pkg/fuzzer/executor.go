@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 	"toolkit/pkg/feedback"
+	"toolkit/pkg/testgroup"
 )
 
 type Executor struct {
@@ -27,6 +28,8 @@ type Input struct {
 	args           []string
 	timeout        int
 	recovertimeout int
+	groupMembers   string
+	groupCheck     bool
 	//
 	pairInput *PairInput              // 统一的并发对输入（goroutine或函数模式）
 	gortPair  *feedback.InputGortPair // 已废弃，保留用于兼容
@@ -92,7 +95,12 @@ func (e *Executor) RunContext(parent context.Context, in Input) Output {
 	} else {
 		strOpPair = "InputOp=" + in.tryOpPair.ToString()
 	}
-	command.Env = append(os.Environ(), strPair, strOpPair)
+	groupCheck := ""
+	if in.groupCheck {
+		groupCheck = "1"
+	}
+	command.Env = append(os.Environ(), strPair, strOpPair,
+		testgroup.EnvMembers+"="+in.groupMembers, testgroup.EnvCheck+"="+groupCheck)
 	if in.timeout != 0 {
 		command.Env = append(command.Env, fmt.Sprintf("TIMEOUT=%v", in.timeout))
 	}

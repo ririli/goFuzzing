@@ -40,6 +40,8 @@ func GetGranularityFromEnv() GranularityMode {
 type Config struct {
 	Bin string
 	Fn  string
+	// GroupMembers is the JSON list passed to a generated group entry.
+	GroupMembers string
 
 	MaxWorker    int
 	MaxExecution int

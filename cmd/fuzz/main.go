@@ -11,19 +11,20 @@ import (
 )
 
 var opts struct {
-	T           string `long:"timeout" description:"Instrument single go source file"`
-	RT          string `long:"recovertimeout" description:"Output instrumented golang source file to the given file. Only allow when instrumenting single golang source file"`
-	FT          string `long:"fuzztime" description:"per-test total fuzzing session time limit in seconds, 0 = unlimited"`
-	PATH        string `long:"path" description:"path"`
-	TASK        string `long:"task" description:"task"`
-	LL          string `long:"llevel" description:"log level [info, debug, normal]"`
-	MaxWoker    string `long:"max" description:"max workers"`
-	Fn          string `long:"func" description:"function"`
-	Feature     string `long:"feature" description:"[full, fb (without feedback), mu (without mutation)]"`
-	LeakCheck   string `long:"check" description:"the position of leakcheck [inside, outside]"`
-	Output      string `long:"output" short:"o" description:"output directory for binary files"`
-	OutDir      string `long:"outdir" description:"directory for aggregated bug reports (allpanic.txt / alldatarace.txt), default gopieRes"`
-	Granularity string `long:"granularity" description:"fuzzing granularity [goroutine, function]. Overrides FUZZ_MODE env var."`
+	T           string  `long:"timeout" description:"Instrument single go source file"`
+	RT          string  `long:"recovertimeout" description:"Output instrumented golang source file to the given file. Only allow when instrumenting single golang source file"`
+	FT          string  `long:"fuzztime" description:"per-test total fuzzing session time limit in seconds, 0 = unlimited"`
+	PATH        string  `long:"path" description:"path"`
+	TASK        string  `long:"task" description:"task"`
+	LL          string  `long:"llevel" description:"log level [info, debug, normal]"`
+	MaxWoker    string  `long:"max" description:"max workers"`
+	Fn          string  `long:"func" description:"function"`
+	Feature     string  `long:"feature" description:"[full, fb (without feedback), mu (without mutation)]"`
+	LeakCheck   string  `long:"check" description:"the position of leakcheck [inside, outside]"`
+	Output      string  `long:"output" short:"o" description:"output directory for binary files"`
+	OutDir      string  `long:"outdir" description:"directory for aggregated bug reports (allpanic.txt / alldatarace.txt), default gopieRes"`
+	Granularity string  `long:"granularity" description:"fuzzing granularity [goroutine, function]. Overrides FUZZ_MODE env var."`
+	TestGroup   *string `long:"test-group" description:"full only: group tests in one binary by regex on their original names"`
 }
 
 func ParseFlags() {
@@ -52,6 +53,10 @@ func resolveGranularity() string {
 
 func main() {
 	ParseFlags()
+	if opts.TestGroup != nil && opts.TASK != "full" {
+		fmt.Fprintln(os.Stderr, "--test-group requires --task full")
+		os.Exit(1)
+	}
 	granularity := resolveGranularity()
 	fmt.Printf("[FUZZ] Granularity mode: %s\n", granularity)
 
@@ -89,7 +94,10 @@ func main() {
 			max, _ := strconv.ParseInt(opts.MaxWoker, 10, 32)
 			maxworker = int(max)
 		}
-		Full(opts.PATH, opts.LL, opts.Feature, maxworker, int(timeout), int(rtimeout), int(fuzztime), granularity, opts.OutDir)
+		if err := Full(opts.PATH, opts.LL, opts.Feature, maxworker, int(timeout), int(rtimeout), int(fuzztime), granularity, opts.OutDir, opts.TestGroup); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "inst":
 		paths := cmd.ListFiles(opts.PATH, func(s string) bool {
 			return strings.HasSuffix(s, ".go")
