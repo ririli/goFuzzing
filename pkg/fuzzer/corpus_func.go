@@ -98,6 +98,11 @@ func (p *CorpusFunc) Get() *feedback.InputPair {
 
 // --- PairCorpus 接口方法 ---
 
+// SetRandom makes RefillTryPairs draw uniformly from the candidate pool.
+func (p *CorpusFunc) SetRandom(seed int64) {
+	p.setRandom(seed)
+}
+
 // GetInput 实现了 PairCorpus 接口。
 func (p *CorpusFunc) GetInput() *PairInput {
 	fp := p.Get()
@@ -332,7 +337,7 @@ func (p *CorpusFunc) RefillTryPairs() {
 		return
 	}
 	p.TryPairs = make(map[string]*feedback.SuspiciousPairInfo)
-	candidates, ok := topPairs(&p.sessionWork, p.SusConPairs, p.selectNum, p.funcScore)
+	candidates, ok := selectPairs(&p.sessionWork, p.SusConPairs, p.selectNum, p.funcScore)
 	if !ok {
 		return
 	}

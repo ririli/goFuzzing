@@ -2,6 +2,7 @@ package fuzzer
 
 import (
 	"context"
+	"math/rand"
 	"sort"
 	"sync"
 	"time"
@@ -12,6 +13,48 @@ import (
 // its zero value keeps the existing standalone corpus APIs unlimited.
 type sessionWork struct {
 	ctx context.Context
+	rng *rand.Rand
+}
+
+// setRandom switches candidate selection from feedback ranking to a uniform
+// draw. A fixed seed makes the selected set reproducible.
+func (w *sessionWork) setRandom(seed int64) {
+	w.rng = rand.New(rand.NewSource(seed))
+}
+
+// selectPairs is the single selection entry point for both pair corpora.
+func selectPairs[P any](work *sessionWork, pairs map[string]P, count int, score func(string) float64) ([]scoredPair[P], bool) {
+	if work.rng != nil {
+		return randomPairs(work, pairs, count)
+	}
+	return topPairs(work, pairs, count, score)
+}
+
+func randomPairs[P any](work *sessionWork, pairs map[string]P, count int) ([]scoredPair[P], bool) {
+	if work.canceled() {
+		return nil, false
+	}
+	if count > len(pairs) {
+		count = len(pairs)
+	}
+	if count <= 0 {
+		return nil, true
+	}
+	keys := make([]string, 0, len(pairs))
+	for key := range pairs {
+		if work.canceled() {
+			return nil, false
+		}
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	order := work.rng.Perm(len(keys))
+	selected := make([]scoredPair[P], 0, count)
+	for _, index := range order[:count] {
+		key := keys[index]
+		selected = append(selected, scoredPair[P]{key: key, pair: pairs[key]})
+	}
+	return selected, true
 }
 
 func (w *sessionWork) setContext(ctx context.Context) {

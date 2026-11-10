@@ -328,6 +328,11 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		pairCorpus = adapter.NewCorpusContext(session, &cfg.Phase)
 		corpusOp = NewCorpusOp(&cfg.Phase)
 		corpusOp.setContext(session)
+		if cfg.RandomSelect {
+			if selector, ok := pairCorpus.(interface{ SetRandom(int64) }); ok {
+				selector.SetRandom(cfg.RandomSeed)
+			}
+		}
 	}
 	wid := atomic.AddUint32(&workerID, 1)
 	ch := make(chan RunContext)
@@ -356,7 +361,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 				groupMembers:   cfg.GroupMembers,
 				groupRepeat:    cfg.GroupRepeat,
 			}
-			if !replay {
+			if !replay && !cfg.NoSchedule {
 				in.pairInput = pairCorpus.GetInput()
 				if work.canceled() {
 					return

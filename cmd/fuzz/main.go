@@ -19,7 +19,8 @@ var opts struct {
 	LL          string  `long:"llevel" description:"log level [info, debug, normal]"`
 	MaxWoker    string  `long:"max" description:"max workers"`
 	Fn          string  `long:"func" description:"function"`
-	Feature     string  `long:"feature" description:"[full, fb (without feedback), mu (without mutation)]"`
+	Feature     string  `long:"feature" description:"[full, nosched (instrumented, no active scheduling), random (uniform selection from the same pool), mu (without mutation)]"`
+	Seed        *string `long:"seed" description:"full with --feature random only: selection seed (default 1)"`
 	LeakCheck   string  `long:"check" description:"the position of leakcheck [inside, outside]"`
 	Output      string  `long:"output" short:"o" description:"output directory for binary files"`
 	OutDir      string  `long:"outdir" description:"directory for aggregated bug reports (allpanic.txt / alldatarace.txt), default gopieRes"`
@@ -71,6 +72,28 @@ func main() {
 			os.Exit(1)
 		}
 	}
+	switch opts.Feature {
+	case "", "full", "nosched", "random", "mu":
+	case "fb":
+		fmt.Fprintln(os.Stderr, "--feature fb is not implemented; use --feature nosched for the no-schedule control")
+		os.Exit(1)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown --feature %q\n", opts.Feature)
+		os.Exit(1)
+	}
+	var seed int64 = 1
+	if opts.Seed != nil {
+		if opts.Feature != "random" {
+			fmt.Fprintln(os.Stderr, "--seed requires --feature random")
+			os.Exit(1)
+		}
+		var err error
+		seed, err = strconv.ParseInt(*opts.Seed, 10, 64)
+		if err != nil || strconv.FormatInt(seed, 10) != *opts.Seed {
+			fmt.Fprintln(os.Stderr, "--seed requires an integer")
+			os.Exit(1)
+		}
+	}
 	granularity := resolveGranularity()
 	fmt.Printf("[FUZZ] Granularity mode: %s\n", granularity)
 
@@ -108,7 +131,7 @@ func main() {
 			max, _ := strconv.ParseInt(opts.MaxWoker, 10, 32)
 			maxworker = int(max)
 		}
-		if err := Full(opts.PATH, opts.LL, opts.Feature, maxworker, int(timeout), int(rtimeout), int(fuzztime), granularity, opts.OutDir, opts.TestGroup, repeat); err != nil {
+		if err := Full(opts.PATH, opts.LL, opts.Feature, seed, maxworker, int(timeout), int(rtimeout), int(fuzztime), granularity, opts.OutDir, opts.TestGroup, repeat); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

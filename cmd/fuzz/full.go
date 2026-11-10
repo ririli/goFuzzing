@@ -10,7 +10,7 @@ import (
 	"toolkit/pkg/fuzzer"
 )
 
-func Full(path string, llevel string, feature string, maxworker int, timeout, rtimeout, fuzztime int, granularity string, outDir string, testGroup *string, repeat int) error {
+func Full(path string, llevel string, feature string, seed int64, maxworker int, timeout, rtimeout, fuzztime int, granularity string, outDir string, testGroup *string, repeat int) error {
 	if timeout == 0 {
 		timeout = 30
 	}
@@ -39,6 +39,8 @@ func Full(path string, llevel string, feature string, maxworker int, timeout, rt
 		fmt.Printf("[TEST_GROUP] bin=%q entry=%s members=%s repeat=%d\n", path, groupEntry, groupMembers, repeat)
 	}
 	// fuzztime 不做 0→默认 归一化：0 表示"不限时"（与上方 timeout/rtimeout 的 0→默认 兜底语义相反，勿混淆）
+	fmt.Printf("[CONFIG] feature=%q no_schedule=%t random_select=%t seed=%d max_execution=250 max_quit=32 max_pre_exec_round=30\n",
+		feature, feature == "nosched", feature == "random", seed)
 	startTime := time.Now()
 	// 跨测试共享的 bug 集合：fuzzing 过程中收集 panic/data race 事件，
 	// 结束后聚合追加到 outDir 下的 allpanic.txt / alldatarace.txt
@@ -107,8 +109,12 @@ func Full(path string, llevel string, feature string, maxworker int, timeout, rt
 				if feature == "mu" {
 					cfg.UseMutate = false
 				}
-				if feature == "fb" {
-					cfg.UseFeedBack = false
+				if feature == "nosched" {
+					cfg.NoSchedule = true
+				}
+				if feature == "random" {
+					cfg.RandomSelect = true
+					cfg.RandomSeed = seed
 				}
 
 				<-limit

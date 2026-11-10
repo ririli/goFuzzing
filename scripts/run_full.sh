@@ -15,6 +15,8 @@ Options:
   --timeout SECONDS         Per-execution timeout (default: 60)
   --fuzz-time SECONDS       Per-test fuzzing session limit (default: 0, unlimited)
   --recover-timeout SECONDS Recovery timeout (default: 200)
+  --feature MODE            full, nosched, random, or mu (default: full)
+  --seed N                  Selection seed for --feature random (default: 1)
   --test-group-bin PATH     Test binary path relative to --bin-dir
   --test-group REGEX        Group matching tests in that binary (requires --test-group-bin)
   --test-repeat N           Rounds per group process (default: 1; >1 uses natural replay)
@@ -29,6 +31,8 @@ granularity="goroutine"
 timeout_seconds=60
 fuzz_time_seconds=0
 recover_timeout_seconds=200
+feature=""
+seed=""
 group_bin=""
 group_pattern=""
 group_repeat=""
@@ -42,6 +46,8 @@ while (($# > 0)); do
         --timeout) timeout_seconds=${2:?missing value for --timeout}; shift 2 ;;
         --fuzz-time) fuzz_time_seconds=${2:?missing value for --fuzz-time}; shift 2 ;;
         --recover-timeout) recover_timeout_seconds=${2:?missing value for --recover-timeout}; shift 2 ;;
+        --feature) feature=${2:?missing value for --feature}; shift 2 ;;
+        --seed) seed=${2:?missing value for --seed}; shift 2 ;;
         --test-group-bin) group_bin=${2:?missing value for --test-group-bin}; shift 2 ;;
         --test-group) group_pattern=${2:?missing value for --test-group}; shift 2 ;;
         --test-repeat) group_repeat=${2:?missing value for --test-repeat}; shift 2 ;;
@@ -99,7 +105,23 @@ if [[ -n "$group_repeat" ]] && [[ -z "$group_bin" || ! "$group_repeat" =~ ^[1-9]
     echo "ERROR: --test-repeat requires test group options and a positive integer" >&2
     exit 2
 fi
+case "$feature" in
+    ""|full|nosched|random|mu) ;;
+    *) echo "ERROR: unknown --feature: $feature" >&2; exit 2 ;;
+esac
+if [[ -n "$seed" && "$feature" != "random" ]]; then
+    echo "ERROR: --seed requires --feature random" >&2
+    exit 2
+fi
 group_repeat=${group_repeat:-1}
+feature_args=()
+if [[ -n "$feature" ]]; then
+    feature_args=(--feature "$feature")
+fi
+seed_args=()
+if [[ -n "$seed" ]]; then
+    seed_args=(--seed "$seed")
+fi
 if [[ -n "$group_bin" ]]; then
     found=false
     for bin in "${bins[@]}"; do
@@ -151,7 +173,7 @@ fi
 
 echo "BinDir: $bin_dir"
 echo "OutDir: $out_dir"
-echo "Granularity: $granularity, Timeout: ${timeout_seconds}s, FuzzTime: ${fuzz_time_seconds}s, RecoverTimeout: ${recover_timeout_seconds}s"
+echo "Granularity: $granularity, Timeout: ${timeout_seconds}s, FuzzTime: ${fuzz_time_seconds}s, RecoverTimeout: ${recover_timeout_seconds}s, Feature: ${feature:-full}"
 echo "Resume: $resume"
 echo "Found ${#bins[@]} binaries"
 echo
@@ -187,6 +209,8 @@ for bin in "${bins[@]}"; do
         --timeout "$timeout_seconds" \
         --fuzztime "$fuzz_time_seconds" \
         --recovertimeout "$recover_timeout_seconds" \
+        "${feature_args[@]}" \
+        "${seed_args[@]}" \
         "${group_args[@]}" \
         --outdir "$out_dir" >"$out_file" 2>&1 || rc=$?
     if ((rc == 0)); then

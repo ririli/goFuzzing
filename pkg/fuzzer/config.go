@@ -58,6 +58,14 @@ type Config struct {
 	UseMutate       bool
 	UseGuide        bool
 
+	// NoSchedule keeps instrumentation and signal collection but never feeds a
+	// target pair or OP to the test binary.
+	NoSchedule bool
+	// RandomSelect replaces the feedback ranking with a uniform draw from the
+	// same candidate pool. RandomSeed fixes the draw order for replay.
+	RandomSelect bool
+	RandomSeed   int64
+
 	TimeOut         int
 	RecoverTimeOut  int
 	MaxFuzzTime     int // 一次 Monitor.Start 整个 fuzzing 流程的墙钟时间上限（秒），0 = 不限时；与 TimeOut（单次执行超时）正交
