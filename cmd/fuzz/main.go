@@ -26,6 +26,7 @@ var opts struct {
 	OutDir      string  `long:"outdir" description:"directory for aggregated bug reports (allpanic.txt / alldatarace.txt), default gopieRes"`
 	Granularity string  `long:"granularity" description:"fuzzing granularity [goroutine, function]. Overrides FUZZ_MODE env var."`
 	TestGroup   *string `long:"test-group" description:"full only: group tests in one binary by regex on their original names"`
+	TestFilter  *string `long:"test-filter" description:"full only: run only tests whose name (without the _1 suffix) matches this regex"`
 	TestRepeat  *string `long:"test-repeat" description:"full with --test-group only: rounds per process (default 1; >1 replays without scheduling)"`
 }
 
@@ -53,11 +54,32 @@ func resolveGranularity() string {
 	return cmd.NormalizeGranularity(os.Getenv("FUZZ_MODE"))
 }
 
+func testFilterValue(filter *string) string {
+	if filter == nil {
+		return ""
+	}
+	return *filter
+}
+
 func main() {
 	ParseFlags()
 	if opts.TestGroup != nil && opts.TASK != "full" {
 		fmt.Fprintln(os.Stderr, "--test-group requires --task full")
 		os.Exit(1)
+	}
+	if opts.TestFilter != nil {
+		if opts.TASK != "full" {
+			fmt.Fprintln(os.Stderr, "--test-filter requires --task full")
+			os.Exit(1)
+		}
+		if opts.TestGroup != nil {
+			fmt.Fprintln(os.Stderr, "--test-filter cannot be combined with --test-group")
+			os.Exit(1)
+		}
+		if *opts.TestFilter == "" {
+			fmt.Fprintln(os.Stderr, "--test-filter requires a nonempty regular expression")
+			os.Exit(1)
+		}
 	}
 	repeat := 1
 	if opts.TestRepeat != nil {
@@ -131,7 +153,7 @@ func main() {
 			max, _ := strconv.ParseInt(opts.MaxWoker, 10, 32)
 			maxworker = int(max)
 		}
-		if err := Full(opts.PATH, opts.LL, opts.Feature, seed, maxworker, int(timeout), int(rtimeout), int(fuzztime), granularity, opts.OutDir, opts.TestGroup, repeat); err != nil {
+		if err := Full(opts.PATH, opts.LL, opts.Feature, seed, maxworker, int(timeout), int(rtimeout), int(fuzztime), granularity, opts.OutDir, opts.TestGroup, testFilterValue(opts.TestFilter), repeat); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

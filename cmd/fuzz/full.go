@@ -4,13 +4,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
 	"toolkit/cmd"
 	"toolkit/pkg/bug"
 	"toolkit/pkg/fuzzer"
 )
 
-func Full(path string, llevel string, feature string, seed int64, maxworker int, timeout, rtimeout, fuzztime int, granularity string, outDir string, testGroup *string, repeat int) error {
+func Full(path string, llevel string, feature string, seed int64, maxworker int, timeout, rtimeout, fuzztime int, granularity string, outDir string, testGroup *string, testFilter string, repeat int) error {
 	if timeout == 0 {
 		timeout = 30
 	}
@@ -39,8 +41,8 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 		fmt.Printf("[TEST_GROUP] bin=%q entry=%s members=%s repeat=%d\n", path, groupEntry, groupMembers, repeat)
 	}
 	// fuzztime 不做 0→默认 归一化：0 表示"不限时"（与上方 timeout/rtimeout 的 0→默认 兜底语义相反，勿混淆）
-	fmt.Printf("[CONFIG] feature=%q no_schedule=%t random_select=%t seed=%d max_execution=250 max_quit=32 max_pre_exec_round=30\n",
-		feature, feature == "nosched", feature == "random", seed)
+	fmt.Printf("[CONFIG] feature=%q test_filter=%q no_schedule=%t random_select=%t seed=%d max_execution=250 max_quit=32 max_pre_exec_round=30\n",
+		feature, testFilter, feature == "nosched", feature == "random", seed)
 	startTime := time.Now()
 	// 跨测试共享的 bug 集合：fuzzing 过程中收集 panic/data race 事件，
 	// 结束后聚合追加到 outDir 下的 allpanic.txt / alldatarace.txt
@@ -75,10 +77,33 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 	if testGroup != nil {
 		bin2tests[path], total = groupTasks, len(groupTasks)
 	} else {
+		var selector *regexp.Regexp
+		if testFilter != "" {
+			var err error
+			selector, err = regexp.Compile(testFilter)
+			if err != nil {
+				return fmt.Errorf("invalid --test-filter: %w", err)
+			}
+		}
 		for _, bin := range cmd.ListFiles(path, cmd.IsExecutable) {
 			tests := cmd.ListTests(bin)
+			if selector != nil {
+				filtered := make([]string, 0, len(tests))
+				for _, test := range tests {
+					if selector.MatchString(strings.TrimSuffix(test, "_1")) {
+						filtered = append(filtered, test)
+					}
+				}
+				tests = filtered
+				if len(tests) == 0 {
+					continue
+				}
+			}
 			bin2tests[bin] = tests
 			total += len(tests)
+		}
+		if total == 0 {
+			return fmt.Errorf("--test-filter matched no tests under %s", path)
 		}
 	}
 

@@ -17,6 +17,7 @@ Options:
   --recover-timeout SECONDS Recovery timeout (default: 200)
   --feature MODE            full, nosched, random, or mu (default: full)
   --seed N                  Selection seed for --feature random (default: 1)
+  --test-filter REGEX       Run only tests whose original name matches REGEX
   --test-group-bin PATH     Test binary path relative to --bin-dir
   --test-group REGEX        Group matching tests in that binary (requires --test-group-bin)
   --test-repeat N           Rounds per group process (default: 1; >1 uses natural replay)
@@ -33,6 +34,7 @@ fuzz_time_seconds=0
 recover_timeout_seconds=200
 feature=""
 seed=""
+test_filter=""
 group_bin=""
 group_pattern=""
 group_repeat=""
@@ -48,6 +50,7 @@ while (($# > 0)); do
         --recover-timeout) recover_timeout_seconds=${2:?missing value for --recover-timeout}; shift 2 ;;
         --feature) feature=${2:?missing value for --feature}; shift 2 ;;
         --seed) seed=${2:?missing value for --seed}; shift 2 ;;
+        --test-filter) test_filter=${2:?missing value for --test-filter}; shift 2 ;;
         --test-group-bin) group_bin=${2:?missing value for --test-group-bin}; shift 2 ;;
         --test-group) group_pattern=${2:?missing value for --test-group}; shift 2 ;;
         --test-repeat) group_repeat=${2:?missing value for --test-repeat}; shift 2 ;;
@@ -113,6 +116,10 @@ if [[ -n "$seed" && "$feature" != "random" ]]; then
     echo "ERROR: --seed requires --feature random" >&2
     exit 2
 fi
+if [[ -n "$test_filter" && ( -n "$group_bin" || -n "$group_pattern" ) ]]; then
+    echo "ERROR: --test-filter cannot be combined with --test-group" >&2
+    exit 2
+fi
 group_repeat=${group_repeat:-1}
 feature_args=()
 if [[ -n "$feature" ]]; then
@@ -121,6 +128,10 @@ fi
 seed_args=()
 if [[ -n "$seed" ]]; then
     seed_args=(--seed "$seed")
+fi
+filter_args=()
+if [[ -n "$test_filter" ]]; then
+    filter_args=(--test-filter "$test_filter")
 fi
 if [[ -n "$group_bin" ]]; then
     found=false
@@ -173,7 +184,7 @@ fi
 
 echo "BinDir: $bin_dir"
 echo "OutDir: $out_dir"
-echo "Granularity: $granularity, Timeout: ${timeout_seconds}s, FuzzTime: ${fuzz_time_seconds}s, RecoverTimeout: ${recover_timeout_seconds}s, Feature: ${feature:-full}"
+echo "Granularity: $granularity, Timeout: ${timeout_seconds}s, FuzzTime: ${fuzz_time_seconds}s, RecoverTimeout: ${recover_timeout_seconds}s, Feature: ${feature:-full}, Filter: ${test_filter:-all}"
 echo "Resume: $resume"
 echo "Found ${#bins[@]} binaries"
 echo
@@ -211,6 +222,7 @@ for bin in "${bins[@]}"; do
         --recovertimeout "$recover_timeout_seconds" \
         "${feature_args[@]}" \
         "${seed_args[@]}" \
+        "${filter_args[@]}" \
         "${group_args[@]}" \
         --outdir "$out_dir" >"$out_file" 2>&1 || rc=$?
     if ((rc == 0)); then
