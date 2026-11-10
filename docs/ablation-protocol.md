@@ -68,3 +68,13 @@ B 对应 `--feature nosched`；C 对应 `--feature random --seed N`；D 为默�
 - C 只随机化 pair 选择；OP 层仍沿用 D 的生成与选择机制，正式比较时需在结果中注明。
 - 旧 `--feature fb` 未读取 `UseFeedBack`，已改为报错；不使用名义开关生成消融曲线。
 - 冒烟 fixture 位于 `/home/riri/exp/t06_smoke_20261110/`：`orig2`（已知竞争）、`fixed2`（原子修复）、`smoke2`（插桩）。冒烟只验证执行路径，不作为效果证据。
+
+## 8 确认性补充（2026-11-10 预登记）
+
+先导中 D 与 C 的命中率都触顶（40/40），无法估计差异。按 T09 的“非触顶案例”要求，在运行前登记以下补充：
+
+- 案例：gorumsF（`TestChannelEnsureStream`）、ginF（`TestRunWithPort`），仅 F 模式，因先导中 ginF 的 B 为 0/10、C/D 为 10/10，且 gorumsF 的 C 首检中位（1.75s）明显早于 D（4.00s）。
+- 组别：C 随机（seed=1）、D 引导；不再跑 A/B，避免重复已知结论。
+- 预算：`--fuzz-time 5`，`--timeout 300`，`MaxExecution=250`、`MaxQuit=32`、`MaxPreExecRound=30`；每组每案例 10 个独立会话。
+- 目的：在共同可观察的短预算下比较 C 与 D 的命中率和首检时间；若预算仍触顶，再降到 3 秒并记录，不事后挑选预算。
+- 结果只用于“是否值得扩大正式实验”的方向判断，不与 120 秒先导混算。
