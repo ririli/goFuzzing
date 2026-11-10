@@ -25,6 +25,7 @@ var opts struct {
 	OutDir      string  `long:"outdir" description:"directory for aggregated bug reports (allpanic.txt / alldatarace.txt), default gopieRes"`
 	Granularity string  `long:"granularity" description:"fuzzing granularity [goroutine, function]. Overrides FUZZ_MODE env var."`
 	TestGroup   *string `long:"test-group" description:"full only: group tests in one binary by regex on their original names"`
+	TestRepeat  *string `long:"test-repeat" description:"full with --test-group only: rounds per process (default 1; >1 replays without scheduling)"`
 }
 
 func ParseFlags() {
@@ -56,6 +57,19 @@ func main() {
 	if opts.TestGroup != nil && opts.TASK != "full" {
 		fmt.Fprintln(os.Stderr, "--test-group requires --task full")
 		os.Exit(1)
+	}
+	repeat := 1
+	if opts.TestRepeat != nil {
+		if opts.TestGroup == nil || opts.TASK != "full" {
+			fmt.Fprintln(os.Stderr, "--test-repeat requires --task full and --test-group")
+			os.Exit(1)
+		}
+		var err error
+		repeat, err = strconv.Atoi(*opts.TestRepeat)
+		if err != nil || repeat < 1 || strconv.Itoa(repeat) != *opts.TestRepeat {
+			fmt.Fprintln(os.Stderr, "--test-repeat requires a positive integer")
+			os.Exit(1)
+		}
 	}
 	granularity := resolveGranularity()
 	fmt.Printf("[FUZZ] Granularity mode: %s\n", granularity)
@@ -94,7 +108,7 @@ func main() {
 			max, _ := strconv.ParseInt(opts.MaxWoker, 10, 32)
 			maxworker = int(max)
 		}
-		if err := Full(opts.PATH, opts.LL, opts.Feature, maxworker, int(timeout), int(rtimeout), int(fuzztime), granularity, opts.OutDir, opts.TestGroup); err != nil {
+		if err := Full(opts.PATH, opts.LL, opts.Feature, maxworker, int(timeout), int(rtimeout), int(fuzztime), granularity, opts.OutDir, opts.TestGroup, repeat); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

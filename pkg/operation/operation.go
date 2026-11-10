@@ -41,6 +41,9 @@ var cancel chan struct{}
 var once sync.Once
 
 var debugSched bool
+var groupReplay bool
+
+const GroupRepeatEnv = "GOPIE_TEST_REPEAT"
 
 func init() {
 	config = NewConfig()
@@ -50,6 +53,7 @@ func init() {
 
 	// SCHED_DEBUG=1 时关闭操作详情日志（fuzzing执行阶段）
 	debugSched = os.Getenv("SCHED_DEBUG") != "1"
+	groupReplay = os.Getenv(GroupRepeatEnv) != ""
 }
 
 // 查找当前等待 ID 对应的前置操作
@@ -136,7 +140,7 @@ func (c *Config) waitDec(id uint64) {
 
 // InstChBF channel 操作前拦截，根据调度配置决定是否等待前置 opId 完成
 func InstChBF(opId uint64) {
-	if !config.doWait(opId) {
+	if groupReplay || !config.doWait(opId) {
 		return
 	}
 	for _, preID := range config.findPrev(opId) {
@@ -173,6 +177,9 @@ func formatFids() string {
 
 // InstChAF channel 操作后记录，用于通知等待者并输出 ObjectID 日志
 func InstChAF[T any | chan T | <-chan T | chan<- T](opId uint64, o T, opType string) {
+	if groupReplay {
+		return
+	}
 	if debugSched {
 		addr := uint64(reflect.ValueOf(o).Pointer())
 		gid := goroutine.CurrentGid()
@@ -192,16 +199,24 @@ func formatFidsField() string {
 // InstChSelectAF select 中的 channel 操作后记录（仅 AF，无 BF）
 // 与 InstChAF 的区别：输出 select=1 标记，fuzzer 据此限制该操作只能做 Op1（pre）
 func InstChSelectAF[T any | chan T | <-chan T | chan<- T](opId uint64, o T, opType string) {
+	if groupReplay {
+		return
+	}
 	InstChSelectAFAddr(opId, uint64(reflect.ValueOf(o).Pointer()), opType)
 }
 
 // CaptureSelectChannel preserves Go's select operand evaluation order.
 func CaptureSelectChannel[T any](ch T, addr *uint64) T {
-	*addr = uint64(reflect.ValueOf(ch).Pointer())
+	if !groupReplay {
+		*addr = uint64(reflect.ValueOf(ch).Pointer())
+	}
 	return ch
 }
 
 func InstChSelectAFAddr(opId uint64, addr uint64, opType string) {
+	if groupReplay {
+		return
+	}
 	if debugSched {
 		gid := goroutine.CurrentGid()
 		print("[FB]chan: obj=", addr, "; opId=", opId, "; gid=", gid, "; op=", opType, "; select=1;", formatFidsField(), "\n")
@@ -214,6 +229,9 @@ func InstWgBF(opId uint64) { InstChBF(opId) }
 
 // InstWgAF WaitGroup 操作后记录
 func InstWgAF(opId uint64, wg any, opType string) {
+	if groupReplay {
+		return
+	}
 	if debugSched {
 		addr := uint64(reflect.ValueOf(wg).Pointer())
 		gid := goroutine.CurrentGid()

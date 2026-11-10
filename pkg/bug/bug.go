@@ -61,6 +61,7 @@ type Evidence struct {
 	Fn  string
 	// GroupMembers is the resolved JSON list for a group execution, if any.
 	GroupMembers string
+	Replay       ReplayProgress
 	// PairInput/PairCovered 为中性的并发对字段，
 	// goroutine 与 function 两种粒度共用。
 	PairInput   string
@@ -70,6 +71,20 @@ type Evidence struct {
 	ExitError   string
 	Duration    time.Duration
 	Associated  bool
+}
+
+// ReplayProgress describes the observed round boundaries of one child process.
+type ReplayProgress struct {
+	Requested int
+	Started   int
+	Completed int
+}
+
+func (p ReplayProgress) LogFields() string {
+	if p.Requested < 2 {
+		return ""
+	}
+	return fmt.Sprintf(" test_repeat=%d rounds_started=%d rounds_completed=%d", p.Requested, p.Started, p.Completed)
 }
 
 // Record 汇总对同一归一化事件的重复观测。

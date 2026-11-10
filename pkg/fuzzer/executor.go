@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"sync"
 	"time"
 	"toolkit/pkg/feedback"
@@ -30,6 +31,7 @@ type Input struct {
 	recovertimeout int
 	groupMembers   string
 	groupCheck     bool
+	groupRepeat    int
 	//
 	pairInput *PairInput              // 统一的并发对输入（goroutine或函数模式）
 	gortPair  *feedback.InputGortPair // 已废弃，保留用于兼容
@@ -79,7 +81,15 @@ func (e *Executor) RunContext(parent context.Context, in Input) Output {
 	defer cancel()
 
 	// 3. 执行命令并绑定上下文
-	command := exec.CommandContext(ctx, in.cmd, in.args...)
+	args := in.args
+	repeat := ""
+	if in.groupRepeat > 1 {
+		repeat = strconv.Itoa(in.groupRepeat)
+		if !in.groupCheck {
+			args = append(append([]string(nil), args...), "-test.count="+repeat)
+		}
+	}
+	command := exec.CommandContext(ctx, in.cmd, args...)
 	// Bound draining if a descendant inherits the output handles.
 	command.WaitDelay = time.Second
 
@@ -95,12 +105,15 @@ func (e *Executor) RunContext(parent context.Context, in Input) Output {
 	} else {
 		strOpPair = "InputOp=" + in.tryOpPair.ToString()
 	}
+	if repeat != "" {
+		strPair, strOpPair = "Input=", "InputOp="
+	}
 	groupCheck := ""
 	if in.groupCheck {
 		groupCheck = "1"
 	}
 	command.Env = append(os.Environ(), strPair, strOpPair,
-		testgroup.EnvMembers+"="+in.groupMembers, testgroup.EnvCheck+"="+groupCheck)
+		testgroup.EnvMembers+"="+in.groupMembers, testgroup.EnvCheck+"="+groupCheck, testgroup.EnvRepeat+"="+repeat)
 	if in.timeout != 0 {
 		command.Env = append(command.Env, fmt.Sprintf("TIMEOUT=%v", in.timeout))
 	}
@@ -108,7 +121,7 @@ func (e *Executor) RunContext(parent context.Context, in Input) Output {
 		command.Env = append(command.Env, fmt.Sprintf("RECOVER_TIMEOUT=%v", in.recovertimeout))
 	}
 	// 传递是否记录调用栈的标志
-	if in.pairInput != nil && !in.pairInput.IsEmpty() {
+	if repeat != "" || in.pairInput != nil && !in.pairInput.IsEmpty() {
 		command.Env = append(command.Env, "RECORD_STACK=1")
 		command.Env = append(command.Env, "SCHED_DEBUG=1")
 	}

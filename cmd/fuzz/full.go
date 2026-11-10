@@ -10,7 +10,7 @@ import (
 	"toolkit/pkg/fuzzer"
 )
 
-func Full(path string, llevel string, feature string, maxworker int, timeout, rtimeout, fuzztime int, granularity string, outDir string, testGroup *string) error {
+func Full(path string, llevel string, feature string, maxworker int, timeout, rtimeout, fuzztime int, granularity string, outDir string, testGroup *string, repeat int) error {
 	if timeout == 0 {
 		timeout = 30
 	}
@@ -32,11 +32,11 @@ func Full(path string, llevel string, feature string, maxworker int, timeout, rt
 		if err != nil {
 			return err
 		}
-		groupTasks, groupEntry, groupMembers, err = planTestGroup(path, *testGroup, mode, timeout)
+		groupTasks, groupEntry, groupMembers, err = planTestGroup(path, *testGroup, mode, timeout, repeat)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("[TEST_GROUP] bin=%q entry=%s members=%s\n", path, groupEntry, groupMembers)
+		fmt.Printf("[TEST_GROUP] bin=%q entry=%s members=%s repeat=%d\n", path, groupEntry, groupMembers, repeat)
 	}
 	// fuzztime 不做 0→默认 归一化：0 表示"不限时"（与上方 timeout/rtimeout 的 0→默认 兜底语义相反，勿混淆）
 	startTime := time.Now()
@@ -92,6 +92,7 @@ func Full(path string, llevel string, feature string, maxworker int, timeout, rt
 				cfg.Fn = test
 				if test == groupEntry {
 					cfg.GroupMembers = groupMembers
+					cfg.GroupRepeat = repeat
 				}
 				cfg.MaxWorker = 4
 				cfg.TimeOut = timeout
@@ -208,7 +209,7 @@ func appendBugRecords(path string, records []bug.Record) error {
 		fmt.Fprintf(f, "bin=%s test=%s count=%d associated=%d signature=%s",
 			rec.Last.Bin, rec.Last.Fn, rec.Count, rec.AssociatedCount, rec.Signature)
 		if rec.Last.GroupMembers != "" {
-			fmt.Fprintf(f, " group_members=%s", rec.Last.GroupMembers)
+			fmt.Fprintf(f, " group_members=%s%s", rec.Last.GroupMembers, rec.Last.Replay.LogFields())
 		}
 		fmt.Fprintln(f)
 		fmt.Fprintf(f, "%s\n\n", rec.Report)

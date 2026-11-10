@@ -43,6 +43,7 @@ type RunContext struct {
 	In      Input
 	Out     Output
 	timeout bool
+	replay  bug.ReplayProgress
 }
 
 var workerID uint32
@@ -81,9 +82,13 @@ func analyzeRunContext(session context.Context, ctx RunContext, executionID uint
 		Bin:          bin,
 		Fn:           fn,
 		GroupMembers: ctx.In.groupMembers,
+		Replay:       ctx.replay,
 		PairCovered:  coveredPairsContext(session, pairSignals),
 		OpCovered:    coveredPairsContext(session, opSignals),
 		Duration:     ctx.Out.Time,
+	}
+	if ctx.In.groupRepeat > 1 {
+		evidence.Mode = "replay"
 	}
 	hasInput := false
 	if ctx.In.pairInput != nil && !ctx.In.pairInput.IsEmpty() {
@@ -289,7 +294,7 @@ func logBugFindingsContext(session context.Context, logCh chan<- string, wid uin
 		if finding.isNew && finding.event.Report != "" {
 			group := ""
 			if evidence := finding.record.Last; evidence.GroupMembers != "" {
-				group = fmt.Sprintf(" group_entry=%s group_members=%s", evidence.Fn, evidence.GroupMembers)
+				group = fmt.Sprintf(" group_entry=%s group_members=%s%s", evidence.Fn, evidence.GroupMembers, evidence.Replay.LogFields())
 			}
 			sendMonitorLogContext(session, logCh, fmt.Sprintf("%s\t[ORACLE REPORT] kind=%s signature=%s%s\n%s",
 				time.Now().String(), finding.event.Kind, finding.event.Signature, group, finding.event.Report))
@@ -313,12 +318,17 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	info := debug || cfg.LogLevel == "info"
 	session, stop := newFuzzSession(startTime, cfg.MaxFuzzTime)
 	work := sessionWork{ctx: session}
+	replay := cfg.GroupRepeat > 1
 	// 根据颗粒度创建 adapter 与 PairCorpus（统一入口，避免多处模式分支）
-	adapter := GetAdapter(cfg.Granularity)
-	pairCorpus := adapter.NewCorpusContext(session, &cfg.Phase)
-
-	corpusOp := NewCorpusOp(&cfg.Phase)
-	corpusOp.setContext(session)
+	var adapter *GranularityAdapter
+	var pairCorpus PairCorpus
+	var corpusOp *CorpusOp
+	if !replay {
+		adapter = GetAdapter(cfg.Granularity)
+		pairCorpus = adapter.NewCorpusContext(session, &cfg.Phase)
+		corpusOp = NewCorpusOp(&cfg.Phase)
+		corpusOp.setContext(session)
+	}
 	wid := atomic.AddUint32(&workerID, 1)
 	ch := make(chan RunContext)
 	var workers sync.WaitGroup
@@ -338,22 +348,23 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			if work.canceled() {
 				return
 			}
-			pairInput := pairCorpus.GetInput()
-			if work.canceled() {
-				return
-			}
-			opInput := corpusOp.Get()
-			if work.canceled() {
-				return
-			}
 			in := Input{
-				pairInput:      pairInput,
-				tryOpPair:      opInput,
 				cmd:            cfg.Bin,
 				args:           testArgs(cfg.Fn),
 				timeout:        cfg.TimeOut,
 				recovertimeout: cfg.RecoverTimeOut,
 				groupMembers:   cfg.GroupMembers,
+				groupRepeat:    cfg.GroupRepeat,
+			}
+			if !replay {
+				in.pairInput = pairCorpus.GetInput()
+				if work.canceled() {
+					return
+				}
+				in.tryOpPair = corpusOp.Get()
+				if work.canceled() {
+					return
+				}
 			}
 			if in.groupMembers != "" {
 				groupAttempts.Add(1)
@@ -400,7 +411,14 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		}
 		executionID := uint64(atomic.AddInt32(&m.etimes, 1))
 		if cfg.GroupMembers != "" {
-			status, members := groupResult(ctx.Out.O)
+			var status, details string
+			label := "members"
+			if replay {
+				status, details, ctx.replay = groupReplayResult(ctx.Out.O, cfg.GroupMembers, cfg.GroupRepeat, replayAborted(ctx.Out.Err))
+				label = "rounds"
+			} else {
+				status, details = groupResult(ctx.Out.O)
+			}
 			if status == "complete" && ctx.Out.Err != nil {
 				status = "test_failed"
 			}
@@ -413,8 +431,8 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			if status == "test_failed" {
 				m.groupFailed++
 			}
-			sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("[TEST_GROUP_RESULT] entry=%s execution=%d status=%s members=%s",
-				cfg.Fn, executionID, status, members))
+			sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("[TEST_GROUP_RESULT] entry=%s execution=%d status=%s%s %s=%s",
+				cfg.Fn, executionID, status, ctx.replay.LogFields(), label, details))
 		}
 		var inputc string
 
@@ -430,58 +448,61 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			return monitorResult(m.bugs)
 		}
 
-		// stderr → 种子信息（通过 GranularityAdapter 解析，按颗粒度分发）
-		pairs, opInfos, err := adapter.ParsePairsContext(session, ctx.Out.Trace)
-		if err == nil {
-			if len(pairs) > 0 {
-				pairCorpus.AddConcurrencyPairs(pairs)
-			}
-			if len(opInfos) > 0 {
-				corpusOp.Add(opInfos)
-			}
-		}
-		if work.canceled() {
-			return monitorResult(m.bugs)
-		}
-		newEdges := 0
-		edges, err := adapter.ParseEdgesContext(session, ctx.Out.Trace)
-		if len(edges) > 0 {
-			newEdges = pairCorpus.AddConcurrencyEdges(edges)
-		}
-		if err != nil && debug {
-			sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Failed to parse some topology edges: %v", time.Now().String(), wid, err))
-		}
-		if work.canceled() {
-			return monitorResult(m.bugs)
-		}
-
-		// 预执行阶段判断（通过接口统一调用）
-		if atomic.LoadUint32(&cfg.Phase) == 0 {
-			pairCorpus.TryEndPreExec(cfg.MaxPreExecRound)
-			pairCorpus.OnPreExecEnd(corpusOp)
-		}
-		if work.canceled() {
-			return monitorResult(m.bugs)
-		}
-
-		// fuzzing 阶段
-		pairSignals, opSignals := analysis.pairSignals, analysis.opSignals
-		if debug {
-			sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Signals: pair=%d op=%d",
-				time.Now().String(), wid, len(pairSignals), len(opSignals)))
-		}
-		madeProgress := analysis.newOracleFinding || newEdges > 0 || pairCorpus.InPreExec()
-		if cfg.UseMutate {
-			if len(pairSignals) > 0 {
-				newlyCovered := pairCorpus.ApplyConcurrencySignals(pairSignals)
-				if len(newlyCovered) > 0 {
-					madeProgress = true
-					pairCorpus.OnCoveredByOp(corpusOp, newlyCovered)
+		madeProgress := analysis.newOracleFinding
+		if !replay {
+			// stderr → 种子信息（通过 GranularityAdapter 解析，按颗粒度分发）
+			pairs, opInfos, err := adapter.ParsePairsContext(session, ctx.Out.Trace)
+			if err == nil {
+				if len(pairs) > 0 {
+					pairCorpus.AddConcurrencyPairs(pairs)
+				}
+				if len(opInfos) > 0 {
+					corpusOp.Add(opInfos)
 				}
 			}
-			if len(opSignals) > 0 {
-				if corpusOp.ApplySignals(opSignals) > 0 {
-					madeProgress = true
+			if work.canceled() {
+				return monitorResult(m.bugs)
+			}
+			newEdges := 0
+			edges, err := adapter.ParseEdgesContext(session, ctx.Out.Trace)
+			if len(edges) > 0 {
+				newEdges = pairCorpus.AddConcurrencyEdges(edges)
+			}
+			if err != nil && debug {
+				sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Failed to parse some topology edges: %v", time.Now().String(), wid, err))
+			}
+			if work.canceled() {
+				return monitorResult(m.bugs)
+			}
+
+			// 预执行阶段判断（通过接口统一调用）
+			if atomic.LoadUint32(&cfg.Phase) == 0 {
+				pairCorpus.TryEndPreExec(cfg.MaxPreExecRound)
+				pairCorpus.OnPreExecEnd(corpusOp)
+			}
+			if work.canceled() {
+				return monitorResult(m.bugs)
+			}
+
+			// fuzzing 阶段
+			pairSignals, opSignals := analysis.pairSignals, analysis.opSignals
+			if debug {
+				sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Signals: pair=%d op=%d",
+					time.Now().String(), wid, len(pairSignals), len(opSignals)))
+			}
+			madeProgress = madeProgress || newEdges > 0 || pairCorpus.InPreExec()
+			if cfg.UseMutate {
+				if len(pairSignals) > 0 {
+					newlyCovered := pairCorpus.ApplyConcurrencySignals(pairSignals)
+					if len(newlyCovered) > 0 {
+						madeProgress = true
+						pairCorpus.OnCoveredByOp(corpusOp, newlyCovered)
+					}
+				}
+				if len(opSignals) > 0 {
+					if corpusOp.ApplySignals(opSignals) > 0 {
+						madeProgress = true
+					}
 				}
 			}
 		}

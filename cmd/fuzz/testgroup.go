@@ -15,7 +15,7 @@ import (
 	"toolkit/pkg/testgroup"
 )
 
-func planTestGroup(bin, pattern string, mode fuzzer.GranularityMode, timeout int) (tasks []string, entry, members string, err error) {
+func planTestGroup(bin, pattern string, mode fuzzer.GranularityMode, timeout, repeat int) (tasks []string, entry, members string, err error) {
 	if !cmd.IsExecutable(bin) {
 		return nil, "", "", fmt.Errorf("--test-group requires --path to point to a single executable test binary: %s", bin)
 	}
@@ -30,7 +30,7 @@ func planTestGroup(bin, pattern string, mode fuzzer.GranularityMode, timeout int
 	defer cancel()
 	list := exec.CommandContext(ctx, bin, "-test.list", `^Test(.*_1|GoPieGroup_[0-9a-f]+)$`)
 	list.WaitDelay = time.Second
-	list.Env = append(os.Environ(), testgroup.EnvMembers+"=", testgroup.EnvCheck+"=")
+	list.Env = append(os.Environ(), testgroup.EnvMembers+"=", testgroup.EnvCheck+"=", testgroup.EnvRepeat+"=")
 	output, err := list.CombinedOutput()
 	if err != nil {
 		return nil, "", "", fmt.Errorf("discover tests in %s: %w\n%s", bin, err, output)
@@ -61,7 +61,7 @@ func planTestGroup(bin, pattern string, mode fuzzer.GranularityMode, timeout int
 		return nil, "", "", err
 	}
 	members = string(encoded)
-	if err := fuzzer.CheckTestGroup(bin, entry, members, mode, timeout); err != nil {
+	if err := fuzzer.CheckTestGroup(bin, entry, members, mode, timeout, repeat); err != nil {
 		return nil, "", "", err
 	}
 	return append([]string{entry}, tasks...), entry, members, nil

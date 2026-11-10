@@ -42,6 +42,7 @@ type Config struct {
 	Fn  string
 	// GroupMembers is the JSON list passed to a generated group entry.
 	GroupMembers string
+	GroupRepeat  int
 
 	MaxWorker    int
 	MaxExecution int
