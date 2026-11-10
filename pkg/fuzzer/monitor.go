@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	_ "net/http/pprof"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,6 +68,24 @@ type runAnalysis struct {
 // 跨测试共享集合（非 nil 时同步写入，用于聚合报告）；bin/fn 记入证据供来源定位。
 func analyzeRun(ctx RunContext, executionID uint64, bugs, shared *bug.Set, bin, fn string) runAnalysis {
 	return analyzeRunContext(context.Background(), ctx, executionID, bugs, shared, bin, fn)
+}
+
+func inputDescription(in Input) string {
+	parts := make([]string, 0, 2)
+	if in.pairInput != nil {
+		if value := in.pairInput.ToString(); value != "" {
+			parts = append(parts, "pair="+value)
+		}
+	}
+	if in.tryOpPair != nil {
+		if value := in.tryOpPair.ToString(); value != "" {
+			parts = append(parts, "op="+value)
+		}
+	}
+	if len(parts) == 0 {
+		return "empty chain"
+	}
+	return strings.Join(parts, " ")
 }
 
 func analyzeRunContext(session context.Context, ctx RunContext, executionID uint64, bugs, shared *bug.Set, bin, fn string) runAnalysis {
@@ -441,7 +460,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		}
 		var inputc string
 
-		inputc = "empty chain"
+		inputc = inputDescription(ctx.In)
 
 		if debug {
 			sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Input: %s", time.Now().String(), wid, inputc))
