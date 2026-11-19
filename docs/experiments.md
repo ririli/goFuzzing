@@ -14,9 +14,11 @@
 ```bash
 bash scripts/run_project_allRaceTest.sh \
   --project-path /home/riri/realProjects/BEEGO/beego \
-  --output-dir "/home/riri/exp/race_results/beego_c30_$(date +%Y%m%d_%H%M%S)" \
-  --count 30 --timeout-minutes 25
+  --output-dir "/home/riri/exp/race_results/beego_c200_add50_$(date +%Y%m%d_%H%M%S)" \
+  --count 200 --extend-on-new-defect 50 --timeout-minutes 40
 ```
+
+自适应基线先以每包完成 200 轮为目标。每发现一个包内首次出现的去重缺陷，目标加 50 轮。基础轮次完成后才执行追加轮次，追加阶段发现的新缺陷也继续加轮。每包所有批次共享 40 分钟墙钟上限，包含批次的 `go test` 构建与运行。复查历史固定轮次方案时，使用 `--count 30 --timeout-minutes 25`。
 
 准备当前 G 副本，已有 `.prepared` 时先核对其源码和二进制状态，不能通过强制重建来续跑：
 
@@ -38,7 +40,7 @@ bash scripts/run_full.sh \
 
 F 阶段对应使用 `--mode F`、`beegoF` 和 `--granularity function`，其余统一参数保持一致。构建、接线和插桩使用脚本，不手工重做已准备副本。
 
-脚本默认值不是研究参数：`run_full.sh` 的默认单次超时为 60 秒、fuzz 会话不限时；基线脚本默认只跑 1 轮、包超时 5 分钟。正式实验必须显式覆盖。
+正式实验须显式传入研究参数。`run_full.sh` 默认单次超时为 60 秒且 fuzz 会话不限时。基线脚本默认固定执行 1 轮且包超时为 5 分钟。传入 `--extend-on-new-defect` 启用自适应模式时，基础轮次默认为 200，包超时默认为 40 分钟。
 
 ## 源码副本、模块和构建
 

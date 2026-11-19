@@ -11,22 +11,25 @@ Usage:
 Options:
   --project-path DIR       被测 Go 项目根目录（必填）
   --output-dir DIR         结果目录（默认: ./race_results/<项目>_<时间戳>）
-  --count N                每个测试函数执行次数（默认: 1）
-  --timeout-minutes N      每个包的超时分钟数（默认: 5）
+  --count N                基础轮次（自适应默认: 200，固定轮次默认: 1）
+  --extend-on-new-defect N  每发现一个包内新缺陷追加 N 轮，启用自适应模式
+  --timeout-minutes N      每个包的超时分钟数（自适应默认: 40，固定轮次默认: 5）
   -h, --help               显示帮助
 EOF
 }
 
 project_path=""
 output_dir=""
-count=1
-timeout_minutes=5
+count=""
+timeout_minutes=""
+extension=""
 
 while (($# > 0)); do
     case "$1" in
         --project-path) project_path=${2:?missing value for --project-path}; shift 2 ;;
         --output-dir) output_dir=${2:?missing value for --output-dir}; shift 2 ;;
         --count) count=${2:?missing value for --count}; shift 2 ;;
+        --extend-on-new-defect) extension=${2:?missing value for --extend-on-new-defect}; shift 2 ;;
         --timeout-minutes) timeout_minutes=${2:?missing value for --timeout-minutes}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -38,8 +41,18 @@ if [[ -z "$project_path" ]]; then
     usage >&2
     exit 2
 fi
+if [[ -n "$extension" ]]; then
+    count=${count:-200}
+    timeout_minutes=${timeout_minutes:-40}
+fi
+count=${count:-1}
+timeout_minutes=${timeout_minutes:-5}
 if [[ ! "$count" =~ ^[1-9][0-9]*$ ]]; then
     echo "ERROR: --count must be a positive integer" >&2
+    exit 2
+fi
+if [[ -n "$extension" && ! "$extension" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: --extend-on-new-defect must be a positive integer" >&2
     exit 2
 fi
 if [[ ! "$timeout_minutes" =~ ^[1-9][0-9]*$ ]]; then
@@ -59,17 +72,26 @@ project_name=$(basename -- "$project_path")
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 decoder="$script_dir/decode_test_json.py"
 digest="$script_dir/race_digest.py"
+adaptive_runner="$script_dir/race_adaptive.py"
 if command -v python3 >/dev/null 2>&1 && [[ -f "$decoder" ]]; then
     have_python=1
 else
     have_python=0
     echo "[WARN] python3 or $decoder missing; aggregate files will hold raw go test -json lines." >&2
 fi
+if [[ -n "$extension" ]] && { ((!have_python)) || [[ ! -f "$digest" || ! -f "$adaptive_runner" ]]; }; then
+    echo "ERROR: adaptive mode requires python3 and the race reporting scripts" >&2
+    exit 1
+fi
 if [[ -z "$output_dir" ]]; then
     output_dir="$PWD/race_results/${project_name}_$(date '+%Y%m%d_%H%M%S')"
 fi
 mkdir -p -- "$output_dir/package_logs"
 output_dir=$(realpath -- "$output_dir")
+rounds_file="$output_dir/adaptive_rounds.jsonl"
+if [[ -n "$extension" ]]; then
+    : >"$rounds_file"
+fi
 
 echo "============================================"
 echo "  Go Race Detector Batch Tester"
@@ -77,6 +99,9 @@ echo "============================================"
 echo "  Project  : $project_path"
 echo "  Output   : $output_dir"
 echo "  Count    : $count"
+if [[ -n "$extension" ]]; then
+    echo "  Extend   : +$extension rounds/new defect"
+fi
 echo "  Timeout  : $timeout_minutes min/package"
 echo "============================================"
 echo
@@ -163,7 +188,16 @@ for ((i = 0; i < total_packages; i++)); do
     printf '  [%d/%d] %s [%s] ' "$((i + 1))" "$total_packages" "$pkg" "$relative_module"
     package_start=$(date +%s)
     rc=0
-    (cd -- "$module_dir" && go test -race -json -count "$count" -timeout "${timeout_minutes}m" "$pkg") >"$package_log" 2>&1 || rc=$?
+    if [[ -n "$extension" ]]; then
+        (cd -- "$module_dir" && python3 "$adaptive_runner" "$pkg" "$project_name" \
+            "$package_log" "$rounds_file" --count "$count" --extension "$extension" \
+            --timeout-minutes "$timeout_minutes") || rc=$?
+        if ((rc == 130 || rc == 143)); then
+            exit "$rc"
+        fi
+    else
+        (cd -- "$module_dir" && go test -race -json -count "$count" -timeout "${timeout_minutes}m" "$pkg") >"$package_log" 2>&1 || rc=$?
+    fi
     elapsed=$(( $(date +%s) - package_start ))
     test_time_seconds=$((test_time_seconds + elapsed))
 
@@ -214,6 +248,9 @@ summary_file="$output_dir/summary.txt"
     echo "  Project          : $project_path"
     echo "  Date             : $(date '+%Y-%m-%d %H:%M:%S')"
     echo "  Count per test   : $count"
+    if [[ -n "$extension" ]]; then
+        echo "  Extend per defect: $extension"
+    fi
     echo "  Timeout/pkg      : $timeout_minutes min"
     echo "  Total packages   : $total_packages"
     echo "  Pass (clean)     : $pass_count"
@@ -224,7 +261,11 @@ summary_file="$output_dir/summary.txt"
     echo "  Total race blocks: $total_races"
     echo "  Total panic lines: $total_panics"
     echo "  Wall time         : $wall_time_seconds s"
-    echo "  go test (sum)     : $test_time_seconds s"
+    if [[ -n "$extension" ]]; then
+        echo "  Package time sum: $test_time_seconds s"
+    else
+        echo "  go test (sum)     : $test_time_seconds s"
+    fi
     echo
     printf '%-64s %-8s %-8s %-8s %-8s\n' Package Result Races Panics Seconds
     while IFS=$'\t' read -r pkg result races panics elapsed; do
@@ -251,6 +292,9 @@ echo "  Panic warnings: $panic_file"
 echo "  Machine-readable table: $csv_file"
 echo "  Readable report: $report_file"
 echo "  Per-package logs: $output_dir/package_logs"
+if [[ -n "$extension" ]]; then
+    echo "  Adaptive rounds: $rounds_file"
+fi
 
 if ((fail_count > 0 || discovery_failed > 0 || race_package_count > 0 || panic_package_count > 0)); then
     exit 1

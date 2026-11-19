@@ -23,25 +23,34 @@ TIMEOUT_MARK = "panic: test timed out after"
 PANIC_BLOCK_LINES = 40
 
 
-def records(path):
-    """Yield (test, text) for each output line; non-json lines pass through."""
-    with open(path, errors="replace") as fh:
+def events(path, offset=0):
+    """Yield Go test events, preserving non-JSON output as output events."""
+    with open(path, "rb") as fh:
+        fh.seek(offset)
         for line in fh:
             try:
-                rec = json.loads(line)
-            except Exception:
-                yield "", line.rstrip("\n")
-                continue
-            out = rec.get("Output")
-            if out is not None:
-                yield rec.get("Test") or "", out.rstrip("\n")
+                rec = json.loads(line.decode("utf-8", errors="replace"))
+                if isinstance(rec, dict):
+                    yield rec
+                    continue
+            except ValueError:
+                pass
+            yield {"Output": line.decode("utf-8", errors="replace")}
 
 
-def blocks(path, kind="all"):
+def records(path, offset=0):
+    """Yield (test, text) for each output line; non-json lines pass through."""
+    for rec in events(path, offset):
+        out = rec.get("Output")
+        if out is not None:
+            yield rec.get("Test") or "", out.rstrip("\r\n")
+
+
+def blocks(path, kind="all", offset=0):
     """Return [(test, lines)] for race and/or panic findings in one log."""
     found = {"race": [], "panic": []}
     cur = None
-    for test, text in records(path):
+    for test, text in records(path, offset):
         if RACE_START in text:
             cur = ("race", test, [text])
             found["race"].append(cur)

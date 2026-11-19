@@ -23,7 +23,7 @@ GoPie 是用于并发缺陷研究的 Go 原型，通过 AST 插桩和调度搜�
 | fuzz | `--timeout 300 --fuzz-time 1800 --recover-timeout 200` |
 | fuzz 并发 | 4 个测试函数 × 每测试 4 子进程，共 16 个被测进程 |
 | 搜索限制 | `MaxExecution=250`、`MaxQuit=32`、`MaxPreExecRound=30`、`SingleCrash=false` |
-| 原生 race 基线 | `--count 30 --timeout-minutes 25` |
+| 原生 race 基线 | `--count 200 --extend-on-new-defect 50 --timeout-minutes 40` |
 
 - 不在同一实验资源预算内并行启动 G/F 或多个项目，以免超卖并发、影响调度与实验可比性。
 - 中断后沿用原路径和 `--resume`。保留 `.done`、`.prepared`、结果及源码，不重新插桩；完成标记不等于执行成功或覆盖完整，必须核对日志、返回码和预期包清单。
@@ -43,5 +43,5 @@ GoPie 是用于并发缺陷研究的 Go 原型，通过 AST 插桩和调度搜�
 
 - 保留原始证据；fuzz 按缺陷类型及唯一 `signature` 计数，并交叉核对聚合文件和逐二进制日志。race 原始 WARNING 次数不能直接与 fuzz 去重数比较；真实 panic 统计须剔除 `panic: test timed out`。
 - 记录实际项目版本、工具版本、测试包范围、参数、缓存状态、失败和欠采样情况。基线与 fuzz 的模块范围、时间预算或去重定义不一致时，不能直接比较总检出数或成本。
-- 被统一 25 分钟闸截断的基线包标为欠采样，不为个别包放大 timeout 重跑，其零检出不能作为无缺陷证据。
+- 被统一 40 分钟上限截断的基线包标为欠采样，不为个别包放大 timeout 重跑，其零检出不能作为无缺陷证据。
 - `PROJECT_COMPLETE.elapsed` 仅为本次脚本调用耗时，中断续跑须另行累计。现有脚本记录的墙钟秒不能当作 CPU 秒；使用 CPU 效率指标前须补齐统一的采集与计算方法。
