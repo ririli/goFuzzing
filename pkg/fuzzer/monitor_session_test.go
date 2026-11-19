@@ -18,6 +18,14 @@ func TestMonitorSessionHelper(t *testing.T) {
 	switch os.Getenv("GOPIE_SESSION_TEST_HELPER") {
 	case "wait":
 		time.Sleep(20 * time.Second)
+	case "fail":
+		t.Error("fixture failure")
+	case "skip":
+		t.Skip("fixture skip")
+	case "exit":
+		os.Exit(3)
+	case "panic":
+		panic("fixture panic")
 	case "enumerate":
 		fmt.Print(monitorRaceReport)
 		var trace strings.Builder

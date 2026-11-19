@@ -24,6 +24,13 @@
 历史基线结果可从原始日志重新生成报告：
 
 ```bash
+### Fuzz 单次执行超时
+
+- 逐二进制日志的 `{TIMEOUT_EXEC}` 记录由单次 `--timeout` 终止的执行。同一日志内用 `session` 和 `attempt` 定位执行，`test` 是测试名。会话截止或提前结束造成的终止计入 `session_canceled`。
+- 每个会话收尾后写一行 `[FUZZER_EXEC_SUMMARY]`。成功启动的执行数 `started` 等于 `completed + skipped + execution_timeouts + session_canceled + other_exits`，启动失败另计为 `start_errors`。`completed` 包含正常结束的失败测试，跳过单列。执行汇总也包含会话收尾时未交给监控器处理的结果。
+- 单次执行超时率用 `sum(execution_timeouts) / sum(started)`，分母为零时记为无可统计执行。从未跑完的会话用 `started > 0 && completed == 0` 筛选，再看超时、跳过和提前退出的构成。整组尝试按一次子进程执行计数。
+- 用逐次超时记录和会话汇总交叉核对。仅有 `etimes` 的历史日志无法计算精确超时率，批次中断后缺少会话汇总的部分标为欠采样。
+
 python3 scripts/race_digest.py <结果目录> <用于识别项目栈帧的路径片段>
 ```
 

@@ -41,10 +41,11 @@ func (m *Monitor) GroupStatus() string {
 }
 
 type RunContext struct {
-	In      Input
-	Out     Output
-	timeout bool
-	replay  bug.ReplayProgress
+	In           Input
+	Out          Output
+	groupStatus  string
+	groupDetails string
+	replay       bug.ReplayProgress
 }
 
 var workerID uint32
@@ -324,7 +325,8 @@ func logBugFindingsContext(session context.Context, logCh chan<- string, wid uin
 func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	startTime := time.Now()
 	m.groupCompleted, m.groupExecuted, m.groupFailed = 0, 0, 0
-	var groupAttempts atomic.Int64
+	var attempts atomic.Uint64
+	var counts executionCounts
 	defer func() {
 		fmt.Printf("[FUZZER] %s elapsed: %.3fs, etimes=%d\n", cfg.Fn, time.Since(startTime).Seconds(), atomic.LoadInt32(&m.etimes))
 	}()
@@ -359,10 +361,11 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	defer func() {
 		stop()
 		workers.Wait()
+		counts.logSummary(wid, cfg.Fn)
 		if cfg.GroupMembers != "" {
-			attempts := groupAttempts.Load()
+			totalAttempts := attempts.Load()
 			fmt.Printf("[TEST_GROUP_SUMMARY] entry=%s attempts=%d complete=%d all_skipped=%d incomplete=%d\n",
-				cfg.Fn, attempts, m.groupCompleted, m.groupCompleted-m.groupExecuted, attempts-int64(m.groupCompleted))
+				cfg.Fn, totalAttempts, m.groupCompleted, m.groupCompleted-m.groupExecuted, totalAttempts-uint64(m.groupCompleted))
 		}
 	}()
 	quit := cfg.MaxQuit
@@ -390,15 +393,31 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 					return
 				}
 			}
-			if in.groupMembers != "" {
-				groupAttempts.Add(1)
-			}
+			attempt := attempts.Add(1)
 			e := Executor{}
-			out := e.RunContext(session, in)
+			run := RunContext{In: in, Out: e.RunContext(session, in)}
+			if in.groupMembers != "" {
+				if replay {
+					run.groupStatus, run.groupDetails, run.replay = groupReplayResult(run.Out.O, in.groupMembers, in.groupRepeat, testProcessAborted(run.Out.Err))
+				} else {
+					run.groupStatus, run.groupDetails = groupResult(run.Out.O)
+				}
+				if run.groupStatus == "complete" && run.Out.Err != nil {
+					run.groupStatus = "test_failed"
+				}
+			}
+			// Account for the result before sending it. The monitor can stop
+			// consuming results while the workers are still finishing.
+			outcome := run.executionOutcome(cfg.Fn)
+			counts[outcome].Add(1)
+			if outcome == executionTimedOut {
+				fmt.Printf("{TIMEOUT_EXEC} session=%d test=%q attempt=%d timeout_s=%d elapsed_s=%.3f\n",
+					wid, cfg.Fn, attempt, in.timeout, run.Out.Time.Seconds())
+			}
 			select {
 			case <-session.Done():
 				return
-			case ch <- RunContext{In: in, Out: out}:
+			case ch <- run:
 			}
 		}
 	}
@@ -435,17 +454,11 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		}
 		executionID := uint64(atomic.AddInt32(&m.etimes, 1))
 		if cfg.GroupMembers != "" {
-			var status, details string
 			label := "members"
 			if replay {
-				status, details, ctx.replay = groupReplayResult(ctx.Out.O, cfg.GroupMembers, cfg.GroupRepeat, replayAborted(ctx.Out.Err))
 				label = "rounds"
-			} else {
-				status, details = groupResult(ctx.Out.O)
 			}
-			if status == "complete" && ctx.Out.Err != nil {
-				status = "test_failed"
-			}
+			status := ctx.groupStatus
 			if status != "incomplete" {
 				m.groupCompleted++
 			}
@@ -456,7 +469,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 				m.groupFailed++
 			}
 			sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("[TEST_GROUP_RESULT] entry=%s execution=%d status=%s%s %s=%s",
-				cfg.Fn, executionID, status, ctx.replay.LogFields(), label, details))
+				cfg.Fn, executionID, status, ctx.replay.LogFields(), label, ctx.groupDetails))
 		}
 		var inputc string
 

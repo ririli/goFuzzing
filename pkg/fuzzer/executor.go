@@ -3,10 +3,12 @@ package fuzzer
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"sync"
 	"time"
@@ -22,7 +24,20 @@ type Output struct {
 	O     string
 	Trace string
 	Time  time.Duration
+
+	started     bool
+	termination processTermination
 }
+
+type processTermination uint8
+
+const (
+	processExited processTermination = iota
+	processTimedOut
+	processCanceled
+)
+
+var errExecutionTimeout = errors.New("execution timed out")
 
 type Input struct {
 	cmd            string
@@ -74,7 +89,7 @@ func (e *Executor) RunContext(parent context.Context, in Input) Output {
 	ctx := parent
 	var cancel context.CancelFunc
 	if in.timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(in.timeout)*time.Second)
+		ctx, cancel = context.WithTimeoutCause(ctx, time.Duration(in.timeout)*time.Second, errExecutionTimeout)
 	} else {
 		cancel = func() {}
 	}
@@ -90,6 +105,22 @@ func (e *Executor) RunContext(parent context.Context, in Input) Output {
 		}
 	}
 	command := exec.CommandContext(ctx, in.cmd, args...)
+	termination := processExited
+	if kill := command.Cancel; kill != nil {
+		command.Cancel = func() error {
+			// The first deadline to cancel ctx fixes the cause, even if the
+			// other deadline expires before Wait returns.
+			cause := context.Cause(ctx)
+			if err := kill(); err != nil {
+				return err
+			}
+			termination = processCanceled
+			if cause == errExecutionTimeout {
+				termination = processTimedOut
+			}
+			return nil
+		}
+	}
 	// Bound draining if a descendant inherits the output handles.
 	command.WaitDelay = time.Second
 
@@ -132,21 +163,47 @@ func (e *Executor) RunContext(parent context.Context, in Input) Output {
 
 	// 6. 启动命令并等待结束
 	start := time.Now()
-	err := command.Run()
+	err := command.Start()
+	started := err == nil
+	if started {
+		err = command.Wait()
+	}
+
+	// A successful Kill call can race with the child exiting on its own.
+	// Windows represents Kill as a nonzero exit code, rather than a signal.
+	if state := command.ProcessState; termination != processExited && state != nil &&
+		(state.Success() || runtime.GOOS != "windows" && state.Exited()) {
+		termination = processExited
+	}
 
 	// 8. 如果执行因超时被杀，追加标记
-	if ctx.Err() == context.DeadlineExceeded && parent.Err() == nil {
+	if termination == processTimedOut {
+		if output := stdoutBuf.Bytes(); len(output) > 0 && output[len(output)-1] != '\n' {
+			stdoutBuf.WriteByte('\n')
+		}
 		fmt.Fprintf(stdoutBuf, "{TIMEOUT_EXEC} execution timed out after %ds\n", in.timeout)
 	}
 
 	stdoutContent := stdoutBuf.String()
 	stderrContent := stderrBuf.String()
 	return Output{
-		Err:   err,
-		O:     stdoutContent,
-		Trace: stderrContent,
-		Time:  time.Since(start),
+		Err:         err,
+		O:           stdoutContent,
+		Trace:       stderrContent,
+		Time:        time.Since(start),
+		started:     started,
+		termination: termination,
 	}
+}
+
+func testProcessAborted(err error) bool {
+	if err == nil {
+		return false
+	}
+	var exit *exec.ExitError
+	// testing.M.Run returns 1 for test failures and race reports. An
+	// unhandled panic or an external kill interrupts the normal test exit.
+	return !errors.As(err, &exit) || exit.ExitCode() != 1
 }
 
 func streamProcess(reader io.Reader, buf *bytes.Buffer, done chan struct{}) {

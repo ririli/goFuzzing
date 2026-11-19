@@ -2,9 +2,7 @@ package fuzzer
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -68,16 +66,6 @@ func memberStatus(results []testgroup.MemberResult) string {
 		}
 	}
 	return status
-}
-
-func replayAborted(err error) bool {
-	if err == nil {
-		return false
-	}
-	var exit *exec.ExitError
-	// testing.M.Run returns 1 for test failures and race reports. An unhandled
-	// panic or an external kill aborts the sequence instead.
-	return !errors.As(err, &exit) || exit.ExitCode() != 1
 }
 
 func groupReplayResult(output, members string, repeat int, aborted bool) (string, string, bug.ReplayProgress) {
