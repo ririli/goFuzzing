@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 
+	"toolkit/internal/inference"
 	"toolkit/pkg/bug"
 )
 
@@ -43,6 +44,8 @@ type Config struct {
 	// GroupMembers is the JSON list passed to a generated group entry.
 	GroupMembers string
 	GroupRepeat  int
+
+	DisabledInference inference.Disabled
 
 	MaxWorker    int
 	MaxExecution int

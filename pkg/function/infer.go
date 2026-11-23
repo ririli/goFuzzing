@@ -7,6 +7,8 @@ import (
 	"os"
 	"sort"
 	"time"
+
+	"toolkit/internal/inference"
 )
 
 const funcEdgePrefix = "[FUNC_EDGE] "
@@ -173,6 +175,11 @@ func PrintFunctionPairs() {
 	if skipRecord {
 		return
 	}
+	disabled, err := inference.ProcessRules()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[GOPIE] %s: %v\n", inference.EnvDisabled, err)
+		return
+	}
 	time.Sleep(500 * time.Millisecond) // 等待异步调用执行完毕
 
 	_ = writeFuncEdges(os.Stderr, tracker.snapshotEdges())
@@ -181,7 +188,10 @@ func PrintFunctionPairs() {
 	observed := tracker.detectOverlaps()
 
 	// 观测锚定：caller 方向邻接推测（一跳） → [SUSPECT]
-	adjacent := tracker.inferAdjacentPairs(observed)
+	var adjacent []*PairInfo
+	if !disabled.Has(inference.FCaller) {
+		adjacent = tracker.inferAdjacentPairs(observed)
+	}
 
 	// 统一去重：按 (fid1,fid2) 合并，冲突时保留高置信度
 	merged := make(map[string]*PairInfo)

@@ -3,6 +3,7 @@ package fuzzer
 import (
 	"context"
 
+	"toolkit/internal/inference"
 	"toolkit/pkg/feedback"
 )
 
@@ -52,12 +53,18 @@ func (a *GranularityAdapter) NewCorpus(phase *uint32) PairCorpus {
 
 // NewCorpusContext 在启动 worker 前将会话取消信号绑定到对应语料库。
 func (a *GranularityAdapter) NewCorpusContext(ctx context.Context, phase *uint32) PairCorpus {
+	return a.newCorpusContext(ctx, phase, 0)
+}
+
+func (a *GranularityAdapter) newCorpusContext(ctx context.Context, phase *uint32, disabled inference.Disabled) PairCorpus {
 	if a.Mode == ModeFunction {
 		corpus := NewCorpusFunc(phase)
+		corpus.disabledInference = disabled
 		corpus.setContext(ctx)
 		return corpus
 	}
 	corpus := NewCorpusGort(phase)
+	corpus.disabledInference = disabled
 	corpus.setContext(ctx)
 	return corpus
 }

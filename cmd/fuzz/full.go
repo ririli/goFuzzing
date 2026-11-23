@@ -8,11 +8,12 @@ import (
 	"strings"
 	"time"
 	"toolkit/cmd"
+	"toolkit/internal/inference"
 	"toolkit/pkg/bug"
 	"toolkit/pkg/fuzzer"
 )
 
-func Full(path string, llevel string, feature string, seed int64, maxworker int, timeout, rtimeout, fuzztime int, granularity string, outDir string, testGroup *string, testFilter string, repeat int) error {
+func Full(path string, llevel string, feature string, seed int64, maxworker int, timeout, rtimeout, fuzztime int, granularity string, outDir string, testGroup *string, testFilter string, repeat int, disabled inference.Disabled) error {
 	if timeout == 0 {
 		timeout = 30
 	}
@@ -129,6 +130,7 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 				cfg.MaxQuit = 32 // 连续无进展的执行次数上限
 				cfg.MaxExecution = 250
 				cfg.LogLevel = llevel
+				cfg.DisabledInference = disabled
 				cfg.Granularity = mode
 				cfg.SharedBugs = sharedBugs
 				if feature == "mu" {

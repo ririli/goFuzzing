@@ -40,6 +40,8 @@ bash scripts/run_full.sh \
 
 F 阶段对应使用 `--mode F`、`beegoF` 和 `--granularity function`，其余统一参数保持一致。构建、接线和插桩使用脚本，不手工重做已准备副本。
 
+推断规则消融可通过 `run_full.sh --disable-inference g-child,g-sibling-all` 关闭指定规则。G 模式支持 `g-parent`、`g-child`、`g-sibling`、`g-sibling-all`，F 模式支持 `f-caller`、`f-callee`。默认全部启用。使用同一版本源码构建 fuzzer 和被测二进制。已有插桩副本可重新编译。每组配置使用独立结果目录，续跑时传入相同的规则组合。
+
 正式实验须显式传入研究参数。`run_full.sh` 默认单次超时为 60 秒且 fuzz 会话不限时。基线脚本默认固定执行 1 轮且包超时为 5 分钟。传入 `--extend-on-new-defect` 启用自适应模式时，基础轮次默认为 200，包超时默认为 40 分钟。
 
 ## 源码副本、模块和构建

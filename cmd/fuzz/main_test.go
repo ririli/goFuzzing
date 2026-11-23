@@ -13,5 +13,5 @@ func TestLiteIntegration(t *testing.T) {
 	if _, err := os.Stat(bin); err != nil {
 		t.Fatalf("GOPIE_INTEGRATION_BIN: %v", err)
 	}
-	Lite(bin, "", "debug", 5, 50, 0, 2, "goroutine")
+	Lite(bin, "", "debug", 5, 50, 0, 2, "goroutine", 0)
 }

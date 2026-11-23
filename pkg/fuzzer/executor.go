@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"sync"
 	"time"
+	"toolkit/internal/inference"
 	"toolkit/pkg/feedback"
 	"toolkit/pkg/testgroup"
 )
@@ -40,6 +41,7 @@ const (
 var errExecutionTimeout = errors.New("execution timed out")
 
 type Input struct {
+	disabledRules  inference.Disabled
 	cmd            string
 	args           []string
 	timeout        int
@@ -144,6 +146,7 @@ func (e *Executor) RunContext(parent context.Context, in Input) Output {
 		groupCheck = "1"
 	}
 	command.Env = append(os.Environ(), strPair, strOpPair,
+		inference.EnvDisabled+"="+in.disabledRules.String(),
 		testgroup.EnvMembers+"="+in.groupMembers, testgroup.EnvCheck+"="+groupCheck, testgroup.EnvRepeat+"="+repeat)
 	if in.timeout != 0 {
 		command.Env = append(command.Env, fmt.Sprintf("TIMEOUT=%v", in.timeout))

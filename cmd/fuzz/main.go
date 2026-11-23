@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"toolkit/cmd"
+	"toolkit/internal/inference"
 
 	"github.com/jessevdk/go-flags"
 )
@@ -28,6 +29,8 @@ var opts struct {
 	TestGroup   *string `long:"test-group" description:"full only: group tests in one binary by regex on their original names"`
 	TestFilter  *string `long:"test-filter" description:"full only: run only tests whose name (without the _1 suffix) matches this regex"`
 	TestRepeat  *string `long:"test-repeat" description:"full with --test-group only: rounds per process (default 1; >1 replays without scheduling)"`
+
+	DisableInference *string `long:"disable-inference" description:"Comma-separated inference rules to disable: g-parent,g-child,g-sibling,g-sibling-all,f-caller,f-callee (full/lite)"`
 }
 
 func ParseFlags() {
@@ -63,6 +66,23 @@ func testFilterValue(filter *string) string {
 
 func main() {
 	ParseFlags()
+	var disabled inference.Disabled
+	if opts.DisableInference != nil {
+		if opts.TASK != "full" && opts.TASK != "lite" && opts.TASK != "validate-inference" {
+			fmt.Fprintln(os.Stderr, "--disable-inference requires --task full or lite")
+			os.Exit(1)
+		}
+		var err error
+		disabled, err = inference.Parse(*opts.DisableInference)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "--disable-inference: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	if opts.TASK == "validate-inference" {
+		fmt.Println(disabled)
+		return
+	}
 	if opts.TestGroup != nil && opts.TASK != "full" {
 		fmt.Fprintln(os.Stderr, "--test-group requires --task full")
 		os.Exit(1)
@@ -119,6 +139,10 @@ func main() {
 	granularity := resolveGranularity()
 	fmt.Printf("[FUZZ] Granularity mode: %s\n", granularity)
 
+	if opts.TASK == "full" || opts.TASK == "lite" {
+		fmt.Printf("[FUZZ] Disabled inference: %q\n", disabled.String())
+	}
+
 	switch opts.TASK {
 	case "lite":
 		var timeout, rtimeout, fuzztime int64
@@ -136,7 +160,7 @@ func main() {
 			max, _ := strconv.ParseInt(opts.MaxWoker, 10, 32)
 			maxworker = int(max)
 		}
-		Lite(opts.PATH, opts.Fn, opts.LL, int(timeout), int(rtimeout), int(fuzztime), maxworker, granularity)
+		Lite(opts.PATH, opts.Fn, opts.LL, int(timeout), int(rtimeout), int(fuzztime), maxworker, granularity, disabled)
 	case "full":
 		var timeout, rtimeout, fuzztime int64
 		if opts.RT != "" {
@@ -153,7 +177,7 @@ func main() {
 			max, _ := strconv.ParseInt(opts.MaxWoker, 10, 32)
 			maxworker = int(max)
 		}
-		if err := Full(opts.PATH, opts.LL, opts.Feature, seed, maxworker, int(timeout), int(rtimeout), int(fuzztime), granularity, opts.OutDir, opts.TestGroup, testFilterValue(opts.TestFilter), repeat); err != nil {
+		if err := Full(opts.PATH, opts.LL, opts.Feature, seed, maxworker, int(timeout), int(rtimeout), int(fuzztime), granularity, opts.OutDir, opts.TestGroup, testFilterValue(opts.TestFilter), repeat, disabled); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

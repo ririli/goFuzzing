@@ -16,6 +16,7 @@ Options:
   --fuzz-time SECONDS       Per-test fuzzing session limit (default: 0, unlimited)
   --recover-timeout SECONDS Recovery timeout (default: 200)
   --feature MODE            full, nosched, random, or mu (default: full)
+  --disable-inference LIST  Comma-separated inference rules to disable (default: all enabled)
   --seed N                  Selection seed for --feature random (default: 1)
   --test-filter REGEX       Run only tests whose original name matches REGEX
   --test-group-bin PATH     Test binary path relative to --bin-dir
@@ -33,6 +34,7 @@ timeout_seconds=60
 fuzz_time_seconds=0
 recover_timeout_seconds=200
 feature=""
+disable_inference=""
 seed=""
 test_filter=""
 group_bin=""
@@ -49,6 +51,8 @@ while (($# > 0)); do
         --fuzz-time) fuzz_time_seconds=${2:?missing value for --fuzz-time}; shift 2 ;;
         --recover-timeout) recover_timeout_seconds=${2:?missing value for --recover-timeout}; shift 2 ;;
         --feature) feature=${2:?missing value for --feature}; shift 2 ;;
+        --disable-inference) disable_inference=${2?missing value for --disable-inference}; shift 2 ;;
+        --disable-inference=*) disable_inference=${1#*=}; shift ;;
         --seed) seed=${2:?missing value for --seed}; shift 2 ;;
         --test-filter) test_filter=${2:?missing value for --test-filter}; shift 2 ;;
         --test-group-bin) group_bin=${2:?missing value for --test-group-bin}; shift 2 ;;
@@ -88,10 +92,28 @@ if [[ ! -x "$fuzz_bin" ]]; then
     exit 1
 fi
 
+inference_args=()
+if [[ -n "$disable_inference" ]]; then
+    disable_inference=$("$fuzz_bin" --task validate-inference --disable-inference="$disable_inference") || exit 2
+    inference_args=(--disable-inference "$disable_inference")
+fi
+
 mkdir -p -- "$out_dir"
 bin_dir=$(realpath -- "$bin_dir")
 out_dir=$(realpath -- "$out_dir")
 done_dir="$out_dir/.done"
+inference_config="$out_dir/.disabled-inference"
+if $resume; then
+    recorded_inference=""
+    if [[ -f "$inference_config" ]]; then
+        recorded_inference=$(cat -- "$inference_config")
+    fi
+    if [[ "$recorded_inference" != "$disable_inference" ]] &&
+        [[ -n $(find "$out_dir" -mindepth 1 -maxdepth 1 ! -name '.disabled-inference.tmp.*' ! -name '.test-group-config' -print -quit) ]]; then
+        echo "ERROR: --resume requires the recorded --disable-inference list or a fresh --out-dir" >&2
+        exit 2
+    fi
+fi
 
 mapfile -d '' bins < <(find "$bin_dir" -type f -perm /111 -print0 | sort -z)
 if ((${#bins[@]} == 0)); then
@@ -167,20 +189,23 @@ elif [[ -f "$group_config" ]]; then
     exit 2
 fi
 
+echo "Disabled inference: ${disable_inference:-(none)}"
 if $resume && [[ -f "$out_dir/PROJECT_COMPLETE" ]]; then
     echo "Already complete: $out_dir/PROJECT_COMPLETE"
     echo "All ${#bins[@]} binaries were processed in a previous run; drop PROJECT_COMPLETE to force a re-run."
     exit 0
 fi
 
-if $resume; then
-    # keep aggregated reports from previous (interrupted) passes
-    mkdir -p -- "$done_dir"
-else
+if ! $resume; then
     rm -rf -- "$done_dir"
-    mkdir -p -- "$done_dir"
     rm -f -- "$out_dir/allpanic.txt" "$out_dir/alldatarace.txt" "$out_dir/PROJECT_COMPLETE"
 fi
+if ! $resume || [[ ! -f "$inference_config" ]]; then
+    config_tmp=$(mktemp -- "$inference_config.tmp.XXXXXX")
+    printf '%s\n' "$disable_inference" >"$config_tmp"
+    mv -f -- "$config_tmp" "$inference_config"
+fi
+mkdir -p -- "$done_dir"
 
 echo "BinDir: $bin_dir"
 echo "OutDir: $out_dir"
@@ -221,6 +246,7 @@ for bin in "${bins[@]}"; do
         --fuzztime "$fuzz_time_seconds" \
         --recovertimeout "$recover_timeout_seconds" \
         "${feature_args[@]}" \
+        "${inference_args[@]}" \
         "${seed_args[@]}" \
         "${filter_args[@]}" \
         "${group_args[@]}" \

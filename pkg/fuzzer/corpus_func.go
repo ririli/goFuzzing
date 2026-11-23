@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"toolkit/internal/inference"
 	"toolkit/pkg/feedback"
 )
 
@@ -23,6 +24,7 @@ type funcEdgeKey struct {
 // 对标 CorpusGort，但使用函数 ID（SuspiciousPairInfo）
 // 而非 goroutine ID（GortPairInfo）。
 type CorpusFunc struct {
+	disabledInference inference.Disabled
 	sessionWork
 	mu              sync.RWMutex
 	CoveredConPairs map[string]*feedback.SuspiciousPairInfo
@@ -482,20 +484,24 @@ func (p *CorpusFunc) inferFromAnchorIndexedLocked(indexes *pairIndexes[*feedback
 
 	changed := 0
 	inferSide := func(fid, other uint64) {
-		for caller := range p.callers[fid] {
-			if p.canceled() {
-				return
-			}
-			if p.addInferredPairIndexedLocked(indexes, caller, other, 0.5, "fuzz_inferred_adjacent") {
-				changed++
+		if !p.disabledInference.Has(inference.FCaller) {
+			for caller := range p.callers[fid] {
+				if p.canceled() {
+					return
+				}
+				if p.addInferredPairIndexedLocked(indexes, caller, other, 0.5, "fuzz_inferred_adjacent") {
+					changed++
+				}
 			}
 		}
-		for callee := range p.callees[fid] {
-			if p.canceled() {
-				return
-			}
-			if p.addInferredPairIndexedLocked(indexes, callee, other, 0.3, "fuzz_inferred_adjacent") {
-				changed++
+		if !p.disabledInference.Has(inference.FCallee) {
+			for callee := range p.callees[fid] {
+				if p.canceled() {
+					return
+				}
+				if p.addInferredPairIndexedLocked(indexes, callee, other, 0.3, "fuzz_inferred_adjacent") {
+					changed++
+				}
 			}
 		}
 	}

@@ -7,6 +7,8 @@ import (
 	"os"
 	"sort"
 	"time"
+
+	"toolkit/internal/inference"
 )
 
 const goroutineEdgePrefix = "[GORT_EDGE] "
@@ -146,10 +148,20 @@ func (gt *GoroutineTracker) DetectGoroutineOverlaps() []*GoroutinePairInfo {
 //
 // gid=0参与扩展但不参与最终输出（由PrintGoroutinePairs过滤）
 func (gt *GoroutineTracker) InferAdjacentPairs(observed []*GoroutinePairInfo) []*GoroutinePairInfo {
+	return gt.inferAdjacentPairs(observed, 0)
+}
+
+func (gt *GoroutineTracker) inferAdjacentPairs(observed []*GoroutinePairInfo, disabled inference.Disabled) []*GoroutinePairInfo {
+	if disabled.Has(inference.GParent) && disabled.Has(inference.GChild) {
+		return nil
+	}
 	gt.mu.RLock()
 	defer gt.mu.RUnlock()
 
-	childViews := indexChildren(gt.childMap)
+	var childViews map[uint64][]childOccurrence
+	if !disabled.Has(inference.GChild) {
+		childViews = indexChildren(gt.childMap)
+	}
 	seen := make(map[string]bool)
 	var pairs []*GoroutinePairInfo
 
@@ -194,36 +206,38 @@ func (gt *GoroutineTracker) InferAdjacentPairs(observed []*GoroutinePairInfo) []
 			})
 		}
 
-		// === 向上：查父节点 ===
+		if !disabled.Has(inference.GParent) {
+			// === 向上：查父节点 ===
 
-		// A 的父与 B
-		if parentA := gt.getParentGid(pair.Gid1); parentA != 0 {
-			if parentA != pair.Gid2 {
-				key := pairKeyAdj(parentA, pair.Gid2)
-				if !seen[key] {
-					seen[key] = true
-					pairs = append(pairs, &GoroutinePairInfo{
-						Gid1:       parentA,
-						Gid2:       pair.Gid2,
-						Confidence: 0.5,
-						SourceType: "inferred_adjacent",
-					})
+			// A 的父与 B
+			if parentA := gt.getParentGid(pair.Gid1); parentA != 0 {
+				if parentA != pair.Gid2 {
+					key := pairKeyAdj(parentA, pair.Gid2)
+					if !seen[key] {
+						seen[key] = true
+						pairs = append(pairs, &GoroutinePairInfo{
+							Gid1:       parentA,
+							Gid2:       pair.Gid2,
+							Confidence: 0.5,
+							SourceType: "inferred_adjacent",
+						})
+					}
 				}
 			}
-		}
 
-		// B 的父与 A
-		if parentB := gt.getParentGid(pair.Gid2); parentB != 0 {
-			if parentB != pair.Gid1 {
-				key := pairKeyAdj(pair.Gid1, parentB)
-				if !seen[key] {
-					seen[key] = true
-					pairs = append(pairs, &GoroutinePairInfo{
-						Gid1:       pair.Gid1,
-						Gid2:       parentB,
-						Confidence: 0.5,
-						SourceType: "inferred_adjacent",
-					})
+			// B 的父与 A
+			if parentB := gt.getParentGid(pair.Gid2); parentB != 0 {
+				if parentB != pair.Gid1 {
+					key := pairKeyAdj(pair.Gid1, parentB)
+					if !seen[key] {
+						seen[key] = true
+						pairs = append(pairs, &GoroutinePairInfo{
+							Gid1:       pair.Gid1,
+							Gid2:       parentB,
+							Confidence: 0.5,
+							SourceType: "inferred_adjacent",
+						})
+					}
 				}
 			}
 		}
@@ -345,6 +359,11 @@ func PrintGoroutinePairs() {
 	if skipRecord {
 		return
 	}
+	disabled, err := inference.ProcessRules()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[GOPIE] %s: %v\n", inference.EnvDisabled, err)
+		return
+	}
 	time.Sleep(500 * time.Millisecond) // 等待子goroutine执行完毕
 
 	_ = writeGoroutineEdges(os.Stderr, tracker.snapshotEdges())
@@ -353,13 +372,19 @@ func PrintGoroutinePairs() {
 	observedPairs := tracker.DetectGoroutineOverlaps()
 
 	// 纯结构推断：同父的所有children两两配对 → [SUSPECT]
-	allSiblingPairs := tracker.InferAllSiblingPairs()
+	var allSiblingPairs []*GoroutinePairInfo
+	if !disabled.Has(inference.GSiblingAll) {
+		allSiblingPairs = tracker.InferAllSiblingPairs()
+	}
 
 	// 观测锚定：邻接推测（父子方向一跳） → [SUSPECT]
-	adjacentPairs := tracker.InferAdjacentPairs(observedPairs)
+	adjacentPairs := tracker.inferAdjacentPairs(observedPairs, disabled)
 
 	// 观测锚定：兄弟邻接推测（ga兄弟×gb, ga×gb兄弟） → [SUSPECT]
-	siblingAdjacentPairs := tracker.InferSiblingAdjacentPairs(observedPairs)
+	var siblingAdjacentPairs []*GoroutinePairInfo
+	if !disabled.Has(inference.GSibling) {
+		siblingAdjacentPairs = tracker.InferSiblingAdjacentPairs(observedPairs)
+	}
 
 	// 统一去重：按 (gid1,gid2) 合并，冲突时保留高置信度
 	merged := make(map[string]*GoroutinePairInfo)

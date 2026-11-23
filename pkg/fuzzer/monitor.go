@@ -346,7 +346,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	var corpusOp *CorpusOp
 	if !replay {
 		adapter = GetAdapter(cfg.Granularity)
-		pairCorpus = adapter.NewCorpusContext(session, &cfg.Phase)
+		pairCorpus = adapter.newCorpusContext(session, &cfg.Phase, cfg.DisabledInference)
 		corpusOp = NewCorpusOp(&cfg.Phase)
 		corpusOp.setContext(session)
 		if cfg.RandomSelect {
@@ -382,6 +382,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 				recovertimeout: cfg.RecoverTimeOut,
 				groupMembers:   cfg.GroupMembers,
 				groupRepeat:    cfg.GroupRepeat,
+				disabledRules:  cfg.DisabledInference,
 			}
 			if !replay && !cfg.NoSchedule {
 				in.pairInput = pairCorpus.GetInput()

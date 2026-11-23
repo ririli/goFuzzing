@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"toolkit/internal/inference"
 	"toolkit/pkg/feedback"
 )
 
@@ -21,6 +22,7 @@ type gortEdgeKey struct {
 // CorpusGort goroutine级别并发对语料库
 // 对标 CorpusPair，但使用 GortPairInfo 替代 SuspiciousPairInfo
 type CorpusGort struct {
+	disabledInference inference.Disabled
 	sessionWork
 	mu              sync.RWMutex
 	CoveredConPairs map[string]*feedback.GortPairInfo // 已覆盖的goroutine并发对 (Rule 0直接观测)
@@ -503,31 +505,37 @@ func (p *CorpusGort) inferFromAnchorIndexedLocked(indexes *pairIndexes[*feedback
 
 	changed := 0
 	inferSide := func(gid, other uint64) {
-		for parent := range p.parents[gid] {
-			if p.canceled() {
-				return
-			}
-			if p.addInferredPairIndexedLocked(indexes, parent, other, 0.5, "fuzz_inferred_adjacent") {
-				changed++
-			}
-			for sibling := range p.children[parent] {
+		if !p.disabledInference.Has(inference.GParent) || !p.disabledInference.Has(inference.GSibling) {
+			for parent := range p.parents[gid] {
 				if p.canceled() {
 					return
 				}
-				if sibling == gid {
-					continue
-				}
-				if p.addInferredPairIndexedLocked(indexes, sibling, other, 0.5, "fuzz_inferred_sibling") {
+				if !p.disabledInference.Has(inference.GParent) && p.addInferredPairIndexedLocked(indexes, parent, other, 0.5, "fuzz_inferred_adjacent") {
 					changed++
+				}
+				if !p.disabledInference.Has(inference.GSibling) {
+					for sibling := range p.children[parent] {
+						if p.canceled() {
+							return
+						}
+						if sibling == gid {
+							continue
+						}
+						if p.addInferredPairIndexedLocked(indexes, sibling, other, 0.5, "fuzz_inferred_sibling") {
+							changed++
+						}
+					}
 				}
 			}
 		}
-		for child := range p.children[gid] {
-			if p.canceled() {
-				return
-			}
-			if p.addInferredPairIndexedLocked(indexes, child, other, 0.3, "fuzz_inferred_adjacent") {
-				changed++
+		if !p.disabledInference.Has(inference.GChild) {
+			for child := range p.children[gid] {
+				if p.canceled() {
+					return
+				}
+				if p.addInferredPairIndexedLocked(indexes, child, other, 0.3, "fuzz_inferred_adjacent") {
+					changed++
+				}
 			}
 		}
 	}
