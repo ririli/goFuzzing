@@ -35,7 +35,7 @@ def race(first, second, address="0x01"):
 
 
 class AdaptiveRaceTest(unittest.TestCase):
-    def simulate(self, batches):
+    def simulate(self, batches, max_batch=0):
         requested = []
         deadline_seen = []
         remaining = iter(batches)
@@ -52,7 +52,7 @@ class AdaptiveRaceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             args = SimpleNamespace(
                 package="example.org/project", marker="project", count=3, extension=2,
-                timeout_minutes=25, log=Path(directory) / "package.json",
+                timeout_minutes=25, max_batch=max_batch, log=Path(directory) / "package.json",
             )
             with patch.object(race_adaptive, "run_batch", side_effect=run_batch):
                 result = race_adaptive.run_package(args)
@@ -90,6 +90,15 @@ class AdaptiveRaceTest(unittest.TestCase):
         self.assertEqual(requested, [3])
         self.assertEqual((result["completed"], result["target"]), (1, 3))
         self.assertEqual(result["stop_reason"], "timeout")
+
+    def test_max_batch_splits_base_rounds(self):
+        result, requested = self.simulate([
+            (0, False, runs("TestCase", "TestCase") + output("PASS")),
+            (0, False, runs("TestCase") + output("PASS")),
+        ], max_batch=2)
+        self.assertEqual(requested, [2, 1])
+        self.assertEqual((result["completed"], result["target"]), (3, 3))
+        self.assertEqual(result["max_batch"], 2)
 
     def test_build_failure_stops_without_retry(self):
         result, requested = self.simulate([(1, False, [{"Action": "build-fail"}])])

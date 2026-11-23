@@ -81,6 +81,8 @@ def run_package(args):
     while completed < target:
         base_phase = completed < initial
         batch_count = (initial if base_phase else target) - completed
+        if args.max_batch > 0:
+            batch_count = min(batch_count, args.max_batch)
         if example_only:
             batch_count = 1
         offset = args.log.stat().st_size
@@ -133,6 +135,7 @@ def run_package(args):
         "base_target": initial,
         "extension": args.extension,
         "timeout_minutes": args.timeout_minutes,
+        "max_batch": args.max_batch,
         "completed": completed,
         "target": target,
         "base_new_defects": base_hits,
@@ -156,7 +159,10 @@ def main():
     ap.add_argument("--count", type=int, required=True)
     ap.add_argument("--extension", type=int, required=True)
     ap.add_argument("--timeout-minutes", type=int, required=True)
+    ap.add_argument("--max-batch", type=int, default=0)
     args = ap.parse_args()
+    if args.max_batch < 0:
+        ap.error("--max-batch must be >= 0")
     signal.signal(signal.SIGTERM, terminate)
     try:
         result = run_package(args)

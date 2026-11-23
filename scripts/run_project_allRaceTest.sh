@@ -14,6 +14,7 @@ Options:
   --count N                基础轮次（自适应默认: 200，固定轮次默认: 1）
   --extend-on-new-defect N  每发现一个包内新缺陷追加 N 轮，启用自适应模式
   --timeout-minutes N      每个包的超时分钟数（自适应默认: 40，固定轮次默认: 5）
+  --max-batch N            自适应模式下单批最多轮次（默认: 0，即不限）
   -h, --help               显示帮助
 EOF
 }
@@ -23,6 +24,7 @@ output_dir=""
 count=""
 timeout_minutes=""
 extension=""
+max_batch="0"
 
 while (($# > 0)); do
     case "$1" in
@@ -31,6 +33,7 @@ while (($# > 0)); do
         --count) count=${2:?missing value for --count}; shift 2 ;;
         --extend-on-new-defect) extension=${2:?missing value for --extend-on-new-defect}; shift 2 ;;
         --timeout-minutes) timeout_minutes=${2:?missing value for --timeout-minutes}; shift 2 ;;
+        --max-batch) max_batch=${2:?missing value for --max-batch}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -57,6 +60,14 @@ if [[ -n "$extension" && ! "$extension" =~ ^[1-9][0-9]*$ ]]; then
 fi
 if [[ ! "$timeout_minutes" =~ ^[1-9][0-9]*$ ]]; then
     echo "ERROR: --timeout-minutes must be a positive integer" >&2
+    exit 2
+fi
+if [[ ! "$max_batch" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: --max-batch must be a non-negative integer" >&2
+    exit 2
+fi
+if [[ -z "$extension" && "$max_batch" != 0 ]]; then
+    echo "ERROR: --max-batch requires --extend-on-new-defect" >&2
     exit 2
 fi
 if ! project_path=$(realpath -- "$project_path") || [[ ! -d "$project_path" ]]; then
@@ -101,6 +112,7 @@ echo "  Output   : $output_dir"
 echo "  Count    : $count"
 if [[ -n "$extension" ]]; then
     echo "  Extend   : +$extension rounds/new defect"
+    echo "  Max batch: $max_batch (0 = unlimited)"
 fi
 echo "  Timeout  : $timeout_minutes min/package"
 echo "============================================"
@@ -191,7 +203,7 @@ for ((i = 0; i < total_packages; i++)); do
     if [[ -n "$extension" ]]; then
         (cd -- "$module_dir" && python3 "$adaptive_runner" "$pkg" "$project_name" \
             "$package_log" "$rounds_file" --count "$count" --extension "$extension" \
-            --timeout-minutes "$timeout_minutes") || rc=$?
+            --timeout-minutes "$timeout_minutes" --max-batch "$max_batch") || rc=$?
         if ((rc == 130 || rc == 143)); then
             exit "$rc"
         fi
@@ -250,6 +262,7 @@ summary_file="$output_dir/summary.txt"
     echo "  Count per test   : $count"
     if [[ -n "$extension" ]]; then
         echo "  Extend per defect: $extension"
+        echo "  Max batch        : $max_batch"
     fi
     echo "  Timeout/pkg      : $timeout_minutes min"
     echo "  Total packages   : $total_packages"

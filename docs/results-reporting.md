@@ -9,7 +9,7 @@
 | 副本中的 `gopieRes/` | fuzz 聚合结果、逐二进制日志和 `.done` |
 | 基线的 `package_logs/*.json` | `go test -json` 一手证据，复核和重算时使用 |
 | 基线的 `REPORT.md` | 去重竞争、真实 panic、欠采样和非干净包，自适应模式还列出各阶段检出数 |
-| 基线的 `adaptive_rounds.jsonl` | 自适应模式的逐包目标、已完成轮次、各阶段新缺陷数、用时、停止原因和日志文件名 |
+| 基线的 `adaptive_rounds.jsonl` | 自适应模式的逐包目标、已完成轮次、各阶段新缺陷数、单批轮次上限、用时、停止原因和日志文件名 |
 | 基线的 `all_race_warnings.txt` / `all_panics.txt` | 命中块；有 Python 解码器时为纯文本，否则可能退回 JSON |
 | `summary.txt` / `summary.csv` | 原始统计及逐包结果，不等于去重后缺陷数 |
 
