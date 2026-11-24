@@ -77,6 +77,14 @@ def panic_signature(lines, marker):
     return (message, access_site(stack, marker, external_sites=True))
 
 
+def log_stem(name):
+    if name.endswith(".json.gz"):
+        return name[:-8]
+    if name.endswith(".json"):
+        return name[:-5]
+    return name
+
+
 def summary_head(res_dir):
     rows, stats = [], []
     with open(os.path.join(res_dir, "summary.txt"), errors="replace") as fh:
@@ -107,16 +115,24 @@ def main():
     if adaptive:
         with open(rounds_path, encoding="utf-8") as fh:
             round_rows = [json.loads(line) for line in fh]
-    packages = {row["log"]: row["package"] for row in round_rows}
     groups = {}
     real_panics = []
     adaptive_panics = {}
     race_warnings = 0
     fake_timeout = Counter()
-    for name in sorted(packages if adaptive else os.listdir(logs)):
-        if not name.endswith(".json"):
-            continue
-        pkg = packages[name] if adaptive else name.split("__", 1)[-1][:-5]
+    available = {}
+    for name in sorted(os.listdir(logs)):
+        if name.endswith(".json") or name.endswith(".json.gz"):
+            available.setdefault(log_stem(name), name)
+    if adaptive:
+        names = [available[row["log"]] for row in round_rows if row["log"] in available]
+        packages = {available[row["log"]]: row["package"]
+                    for row in round_rows if row["log"] in available}
+    else:
+        names = sorted(available.values())
+        packages = {}
+    for name in names:
+        pkg = packages[name] if adaptive else log_stem(name).split("__", 1)[-1]
         path = os.path.join(logs, name)
         for test, lines in blocks(path, "race"):
             race_warnings += 1

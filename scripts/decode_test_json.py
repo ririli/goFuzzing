@@ -12,6 +12,7 @@ Importable:
   blocks(path, kind) -> [(test, [text_line, ...]), ...]
 """
 import argparse
+import gzip
 import json
 import re
 import sys
@@ -23,9 +24,15 @@ TIMEOUT_MARK = "panic: test timed out after"
 PANIC_BLOCK_LINES = 40
 
 
+def _open_log(path):
+    if str(path).endswith(".gz"):
+        return gzip.open(path, "rb")
+    return open(path, "rb")
+
+
 def events(path, offset=0):
     """Yield Go test events, preserving non-JSON output as output events."""
-    with open(path, "rb") as fh:
+    with _open_log(path) as fh:
         fh.seek(offset)
         for line in fh:
             try:

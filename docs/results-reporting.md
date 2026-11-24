@@ -14,6 +14,7 @@
 | `summary.txt` / `summary.csv` | 原始统计及逐包结果，不等于去重后缺陷数 |
 
 - fuzz 的竞争和 panic 按缺陷类型及唯一 `signature` 计数，交叉核对聚合文件与逐二进制日志中的 `[ORACLE REPORT]`、`WARNING: DATA RACE`、`panic:`，检查聚合是否漏写。
+- 长跑期间 `package_logs/*.json` 超过 60 分钟会被无损压缩为 `.json.gz`；`race_digest.py` 与 `decode_test_json.py` 同时支持两种后缀，重算报告不受影响。
 - 基线用解码后的证据核对，真实 panic 剔除 `panic: test timed out`。固定轮次的实际完成情况需查原始日志。自适应模式下，`completed < target` 的包标为欠采样，并按 `stop_reason` 区分超时、构建失败、提前退出和没有可运行的测试。
 - 自适应模式的数据竞争按无序的访问点对去重，访问栈优先取项目帧，其次取可识别的外部帧。真实 panic 或 fatal error 按消息和崩溃栈位置去重。阶段检出数在每个包内去重后累加，项目级去重数按所有包合并计算。
 - 轮次按顶层 `Test` 的重复计算。仅有 fuzz 种子测试的包按顶层 `Fuzz` 重复计算；混合包遵循 `go test -count` 的执行顺序，示例每个批次执行一次。仅有可执行示例的包按每批一轮。中断批次优先用下一轮的开始确认上一轮已经结束，最后一个无法确认结束的轮次不计入。
