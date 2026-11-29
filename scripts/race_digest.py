@@ -123,7 +123,7 @@ def main():
     available = {}
     for name in sorted(os.listdir(logs)):
         if name.endswith(".json") or name.endswith(".json.gz"):
-            available.setdefault(log_stem(name), name)
+            available.setdefault(log_stem(name) + ".json", name)
     if adaptive:
         names = [available[row["log"]] for row in round_rows if row["log"] in available]
         packages = {available[row["log"]]: row["package"]
