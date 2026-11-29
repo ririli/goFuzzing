@@ -68,6 +68,7 @@ def access_site(lines, marker, external_sites):
 def panic_signature(lines, marker):
     """Deduplicate by the message and the first project frame in the crashing stack."""
     message = re.sub(r"\b0x[0-9a-fA-F]+\b", "<addr>", lines[0])
+    message = re.sub(r"/tmp/go-build\d+", "<tmp>", message)
     stack = []
     for line in lines[1:]:
         if line.strip():
