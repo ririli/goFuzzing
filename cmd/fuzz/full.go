@@ -13,7 +13,7 @@ import (
 	"toolkit/pkg/fuzzer"
 )
 
-func Full(path string, llevel string, feature string, seed int64, maxworker int, timeout, rtimeout, fuzztime int, granularity string, outDir string, testGroup *string, testFilter string, repeat int, disabled inference.Disabled) error {
+func Full(path string, llevel string, feature string, seed int64, maxworker int, timeout, rtimeout, fuzztime int, granularity string, outDir string, testGroup *string, testFilter string, repeat int, disabled inference.Disabled, noEntryReduction bool) error {
 	if timeout == 0 {
 		timeout = 30
 	}
@@ -131,6 +131,7 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 				cfg.MaxExecution = 250
 				cfg.LogLevel = llevel
 				cfg.DisabledInference = disabled
+				cfg.DisableEntryReduction = noEntryReduction
 				cfg.Granularity = mode
 				cfg.SharedBugs = sharedBugs
 				if feature == "mu" {

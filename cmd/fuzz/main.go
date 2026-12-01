@@ -26,11 +26,13 @@ var opts struct {
 	Output      string  `long:"output" short:"o" description:"output directory for binary files"`
 	OutDir      string  `long:"outdir" description:"directory for aggregated bug reports (allpanic.txt / alldatarace.txt), default gopieRes"`
 	Granularity string  `long:"granularity" description:"fuzzing granularity [goroutine, function]. Overrides FUZZ_MODE env var."`
+	NoAfterGo   bool    `long:"no-aftergo" description:"Disable AfterGo instrumentation with --task inst in goroutine mode"`
 	TestGroup   *string `long:"test-group" description:"full only: group tests in one binary by regex on their original names"`
 	TestFilter  *string `long:"test-filter" description:"full only: run only tests whose name (without the _1 suffix) matches this regex"`
 	TestRepeat  *string `long:"test-repeat" description:"full with --test-group only: rounds per process (default 1; >1 replays without scheduling)"`
 
 	DisableInference *string `long:"disable-inference" description:"Comma-separated inference rules to disable: g-parent,g-child,g-sibling,g-sibling-all,f-caller,f-callee (full/lite)"`
+	NoEntryReduction bool    `long:"no-entry-reduction" description:"Keep ancestor entry targets for comparison (goroutine full/lite)"`
 }
 
 func ParseFlags() {
@@ -66,6 +68,14 @@ func testFilterValue(filter *string) string {
 
 func main() {
 	ParseFlags()
+	if opts.NoEntryReduction && (resolveGranularity() != "goroutine" || (opts.TASK != "full" && opts.TASK != "lite")) {
+		fmt.Fprintln(os.Stderr, "--no-entry-reduction requires goroutine granularity and --task full or lite")
+		os.Exit(1)
+	}
+	if opts.NoAfterGo && (opts.TASK != "inst" || resolveGranularity() != "goroutine") {
+		fmt.Fprintln(os.Stderr, "--no-aftergo requires --task inst in goroutine mode")
+		os.Exit(1)
+	}
 	var disabled inference.Disabled
 	if opts.DisableInference != nil {
 		if opts.TASK != "full" && opts.TASK != "lite" && opts.TASK != "validate-inference" {
@@ -141,6 +151,9 @@ func main() {
 
 	if opts.TASK == "full" || opts.TASK == "lite" {
 		fmt.Printf("[FUZZ] Disabled inference: %q\n", disabled.String())
+		if granularity == "goroutine" {
+			fmt.Printf("[FUZZ] Instance entry reduction: %t\n", !opts.NoEntryReduction)
+		}
 	}
 
 	switch opts.TASK {
@@ -160,7 +173,7 @@ func main() {
 			max, _ := strconv.ParseInt(opts.MaxWoker, 10, 32)
 			maxworker = int(max)
 		}
-		Lite(opts.PATH, opts.Fn, opts.LL, int(timeout), int(rtimeout), int(fuzztime), maxworker, granularity, disabled)
+		Lite(opts.PATH, opts.Fn, opts.LL, int(timeout), int(rtimeout), int(fuzztime), maxworker, granularity, disabled, opts.NoEntryReduction)
 	case "full":
 		var timeout, rtimeout, fuzztime int64
 		if opts.RT != "" {
@@ -177,7 +190,7 @@ func main() {
 			max, _ := strconv.ParseInt(opts.MaxWoker, 10, 32)
 			maxworker = int(max)
 		}
-		if err := Full(opts.PATH, opts.LL, opts.Feature, seed, maxworker, int(timeout), int(rtimeout), int(fuzztime), granularity, opts.OutDir, opts.TestGroup, testFilterValue(opts.TestFilter), repeat, disabled); err != nil {
+		if err := Full(opts.PATH, opts.LL, opts.Feature, seed, maxworker, int(timeout), int(rtimeout), int(fuzztime), granularity, opts.OutDir, opts.TestGroup, testFilterValue(opts.TestFilter), repeat, disabled, opts.NoEntryReduction); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -189,7 +202,10 @@ func main() {
 		if opts.LeakCheck != "" {
 			pos = opts.LeakCheck
 		}
-		Inst(paths, pos, granularity)
+		if err := Inst(paths, pos, granularity, opts.NoAfterGo); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "bins":
 		paths := cmd.ListFiles(opts.PATH, func(s string) bool {
 			return strings.HasSuffix(s, "_test.go")

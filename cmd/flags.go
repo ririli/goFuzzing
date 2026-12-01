@@ -14,6 +14,7 @@ var Opts struct {
 	OnlyGoleak  string `long:"onlygoleak" description:"only goleak inst"`
 	Pos         string `long:"checkpos" description:"leak check position"`
 	Granularity string `long:"granularity" description:"fuzzing granularity [goroutine, function]" default:"goroutine"`
+	NoAfterGo   bool   `long:"no-aftergo" description:"Disable AfterGo instrumentation in goroutine mode"`
 }
 
 // NormalizeGranularity 将颗粒度参数归一化为 "goroutine" 或 "function"：

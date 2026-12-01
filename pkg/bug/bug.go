@@ -64,13 +64,18 @@ type Evidence struct {
 	Replay       ReplayProgress
 	// PairInput/PairCovered 为中性的并发对字段，
 	// goroutine 与 function 两种粒度共用。
-	PairInput   string
-	OpInput     string
-	PairCovered []Pair
-	OpCovered   []Pair
-	ExitError   string
-	Duration    time.Duration
-	Associated  bool
+	PairInput     string
+	OpInput       string
+	SpawnInput    string
+	SpawnStatus   string
+	SpawnInstance int
+	EntryInput    string
+	EntryStatus   string
+	PairCovered   []Pair
+	OpCovered     []Pair
+	ExitError     string
+	Duration      time.Duration
+	Associated    bool
 }
 
 // ReplayProgress describes the observed round boundaries of one child process.

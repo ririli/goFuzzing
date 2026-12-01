@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"sync"
 	"time"
+	"toolkit/internal/aftergo"
 	"toolkit/internal/inference"
 	"toolkit/pkg/feedback"
 	"toolkit/pkg/testgroup"
@@ -49,6 +50,9 @@ type Input struct {
 	groupMembers   string
 	groupCheck     bool
 	groupRepeat    int
+	spawnTrace     bool
+	spawnInput     *aftergo.Target
+	entryInput     *aftergo.EntryTarget
 	//
 	pairInput *PairInput              // 统一的并发对输入（goroutine或函数模式）
 	gortPair  *feedback.InputGortPair // 已废弃，保留用于兼容
@@ -141,11 +145,25 @@ func (e *Executor) RunContext(parent context.Context, in Input) Output {
 	if repeat != "" {
 		strPair, strOpPair = "Input=", "InputOp="
 	}
+	spawnInput, entryInput, spawnTrace := "", "", "0"
+	if repeat == "" {
+		if in.entryInput != nil {
+			entryInput = in.entryInput.String()
+			strPair, strOpPair = "Input=", "InputOp="
+		} else if in.spawnInput != nil {
+			spawnInput = in.spawnInput.String()
+			strPair, strOpPair = "Input=", "InputOp="
+		}
+		if in.spawnTrace {
+			spawnTrace = "1"
+		}
+	}
 	groupCheck := ""
 	if in.groupCheck {
 		groupCheck = "1"
 	}
 	command.Env = append(os.Environ(), strPair, strOpPair,
+		aftergo.InputEnv+"="+spawnInput, aftergo.EntryInputEnv+"="+entryInput, aftergo.TraceEnv+"="+spawnTrace,
 		inference.EnvDisabled+"="+in.disabledRules.String(),
 		testgroup.EnvMembers+"="+in.groupMembers, testgroup.EnvCheck+"="+groupCheck, testgroup.EnvRepeat+"="+repeat)
 	if in.timeout != 0 {
@@ -154,10 +172,12 @@ func (e *Executor) RunContext(parent context.Context, in Input) Output {
 	if in.recovertimeout != 0 {
 		command.Env = append(command.Env, fmt.Sprintf("RECOVER_TIMEOUT=%v", in.recovertimeout))
 	}
-	// 传递是否记录调用栈的标志
-	if repeat != "" || in.pairInput != nil && !in.pairInput.IsEmpty() {
+	// Entry matching uses Spawn paths even when lifecycle tracing is disabled.
+	if repeat != "" || entryInput != "" || spawnInput == "" && !in.pairInput.IsEmpty() {
 		command.Env = append(command.Env, "RECORD_STACK=1")
 		command.Env = append(command.Env, "SCHED_DEBUG=1")
+	} else if spawnTrace == "1" || spawnInput != "" {
+		command.Env = append(command.Env, "RECORD_STACK=0")
 	}
 	// Let os/exec drain both streams before Wait returns. Scanner's default
 	// token limit and Run with externally read pipes can lose oracle reports.

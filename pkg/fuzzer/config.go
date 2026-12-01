@@ -45,7 +45,8 @@ type Config struct {
 	GroupMembers string
 	GroupRepeat  int
 
-	DisabledInference inference.Disabled
+	DisabledInference     inference.Disabled
+	DisableEntryReduction bool
 
 	MaxWorker    int
 	MaxExecution int

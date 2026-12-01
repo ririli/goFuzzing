@@ -11,7 +11,9 @@ import (
 	"golang.org/x/tools/go/ast/astutil"
 )
 
-// GoroutinePass 插桩go语句，为每个goroutine分配唯一ID并包装生命周期hook
+// GoroutinePass 为 go 语句分配站点 ID 并包装子 goroutine 的生命周期。
+// 默认还会在父方的 go 语句之后加 AfterGo，并通过本次创建的标记关联子入口。
+// 禁用 AfterGo 时沿用下面的入口包装。
 // 将 go f(args) 转换为:
 //
 //	go func(_parentGid uint64) {
@@ -37,10 +39,34 @@ var (
 	// 导入名/路径复用 global.go 的 GortImportName/GortImportPath
 )
 
-type GoroutinePass struct{}
+type GoroutinePass struct {
+	DisableAfterGo bool
+	sites          map[*ast.GoStmt]uint64
+	names          map[string]bool
+}
 
 func (p *GoroutinePass) Before(iCtx *inst.InstContext) {
 	iCtx.SetMetadata(GoroutineInstNeed, false)
+	if !p.DisableAfterGo {
+		p.sites = make(map[*ast.GoStmt]uint64)
+		p.names = make(map[string]bool)
+		needsPackageTypes := false
+		ast.Inspect(iCtx.AstFile, func(node ast.Node) bool {
+			switch node := node.(type) {
+			case *ast.Ident:
+				p.names[node.Name] = true
+			case *ast.GoStmt:
+				needsPackageTypes = needsPackageTypes || iCtx.Type.TypeOf(node.Call.Fun) == nil
+				for _, arg := range node.Call.Args {
+					needsPackageTypes = needsPackageTypes || iCtx.Type.TypeOf(arg) == nil
+				}
+			}
+			return true
+		})
+		if needsPackageTypes {
+			iCtx.ResolvePackageTypes()
+		}
+	}
 }
 
 func (p *GoroutinePass) After(iCtx *inst.InstContext) {
@@ -63,6 +89,10 @@ func (p *GoroutinePass) GetPreApply(iCtx *inst.InstContext) func(*astutil.Cursor
 		case *ast.GoStmt:
 			id := iCtx.GetNewOpId()
 			Add(concrete.Pos(), id) // 注册goroutine ID到全局map（供其他pass查找）
+			if !p.DisableAfterGo {
+				p.sites[concrete] = id
+				return true
+			}
 
 			// 方法调用的接收者提前求值到父 goroutine（与实参同理）。
 			// 原 go 语句的接收者在父 goroutine、go 语句处求值；若原样保留在
@@ -123,7 +153,7 @@ func (p *GoroutinePass) GetPreApply(iCtx *inst.InstContext) func(*astutil.Cursor
 				}
 			}
 
-			newStmt := wrapGoStmt(concrete, id, argIdents, recvIdent)
+			newStmt := wrapGoStmt(concrete, id, argIdents, recvIdent, "_parentGid")
 			c.Replace(newStmt)
 			iCtx.SetMetadata(GoroutineInstNeed, true)
 		}
@@ -132,7 +162,131 @@ func (p *GoroutinePass) GetPreApply(iCtx *inst.InstContext) func(*astutil.Cursor
 }
 
 func (p *GoroutinePass) GetPostApply(iCtx *inst.InstContext) func(*astutil.Cursor) bool {
-	return nil
+	if p.DisableAfterGo {
+		return nil
+	}
+	return func(c *astutil.Cursor) bool {
+		stmt, ok := c.Node().(*ast.GoStmt)
+		if !ok {
+			return true
+		}
+		id := p.sites[stmt]
+		c.Replace(p.wrapAfterGo(iCtx, stmt, id))
+		iCtx.SetMetadata(GoroutineInstNeed, true)
+		return true
+	}
+}
+
+func (p *GoroutinePass) freshName(name string) string {
+	for p.names[name] {
+		name += "_"
+	}
+	p.names[name] = true
+	return name
+}
+
+func (p *GoroutinePass) wrapAfterGo(iCtx *inst.InstContext, stmt *ast.GoStmt, id uint64) *ast.BlockStmt {
+	var statements []ast.Stmt
+	var callable ast.Expr
+	if captureGoCallable(iCtx, stmt.Call.Fun) {
+		callable = ast.NewIdent(p.freshName(fmt.Sprintf("_recv_%d", id)))
+		statements = append(statements, bindGoOperands([]ast.Expr{callable}, stmt.Call.Fun))
+	}
+	var args []ast.Expr
+	for i, arg := range stmt.Call.Args {
+		value := iCtx.Type.Types[arg]
+		if value.IsNil() || value.Value != nil || inferredFunctionArgument(iCtx.Type, arg) {
+			args = append(args, arg)
+			continue
+		}
+		// Type checking is best-effort for a single source file. Literal
+		// constants still need their call context when the callee is unknown.
+		if value.Type == nil {
+			switch operand := ast.Unparen(arg).(type) {
+			case *ast.BasicLit:
+				args = append(args, arg)
+				continue
+			case *ast.Ident:
+				if operand.Name == "nil" || operand.Name == "true" || operand.Name == "false" {
+					args = append(args, arg)
+					continue
+				}
+			}
+		}
+		count := 1
+		if tuple, ok := value.Type.(*types.Tuple); ok {
+			count = tuple.Len()
+		}
+		names := make([]ast.Expr, 0, count)
+		for j := 0; j < count; j++ {
+			names = append(names, ast.NewIdent(p.freshName(fmt.Sprintf("_arg_%d_%d", id, i+j))))
+		}
+		statements = append(statements, bindGoOperands(names, arg))
+		args = append(args, names...)
+	}
+
+	launch := p.freshName(fmt.Sprintf("_launch_%d", id))
+	prepare := NewArgCall(GortImportName, "PrepareSpawn", []ast.Expr{
+		&ast.BasicLit{Kind: token.INT, Value: strconv.FormatUint(id, 10)},
+	})
+	statements = append(statements, bindGoOperands([]ast.Expr{ast.NewIdent(launch)}, prepare))
+	parentName := p.freshName(fmt.Sprintf("_parentGid_%d", id))
+	wrapped := wrapGoStmt(stmt, id, args, callable, parentName)
+	child := wrapped.Call.Fun.(*ast.FuncLit)
+	child.Type.Params.List = append(child.Type.Params.List, &ast.Field{
+		Names: []*ast.Ident{ast.NewIdent(launch)},
+		Type:  &ast.SelectorExpr{X: ast.NewIdent(GortImportName), Sel: ast.NewIdent("Spawn")},
+	})
+	child.Body.List = append([]ast.Stmt{
+		NewArgCallExpr(GortImportName, "ChildSpawnEntry", []ast.Expr{ast.NewIdent(launch)}),
+	}, child.Body.List...)
+	wrapped.Call.Args = append(wrapped.Call.Args, ast.NewIdent(launch))
+	statements = append(statements, wrapped,
+		NewArgCallExpr(GortImportName, "AfterGo", []ast.Expr{ast.NewIdent(launch)}))
+	return &ast.BlockStmt{Lbrace: stmt.Pos(), List: statements, Rbrace: stmt.End()}
+}
+
+func bindGoOperands(names []ast.Expr, value ast.Expr) *ast.AssignStmt {
+	return &ast.AssignStmt{Lhs: names, Tok: token.DEFINE, Rhs: []ast.Expr{value}}
+}
+
+// An inferred generic function reference needs its expected argument type to
+// instantiate. It denotes a declaration and has no side effects to hoist.
+func inferredFunctionArgument(info *types.Info, arg ast.Expr) bool {
+	var ident *ast.Ident
+	switch value := ast.Unparen(arg).(type) {
+	case *ast.Ident:
+		ident = value
+	case *ast.SelectorExpr:
+		ident = value.Sel
+	default:
+		return false
+	}
+	_, inferred := info.Instances[ident]
+	_, declared := info.Uses[ident].(*types.Func)
+	return inferred && declared
+}
+
+func captureGoCallable(iCtx *inst.InstContext, expr ast.Expr) bool {
+	switch fun := ast.Unparen(expr).(type) {
+	case *ast.Ident:
+		_, variable := iCtx.Type.Uses[fun].(*types.Var)
+		return variable
+	case *ast.SelectorExpr:
+		if _, variable := iCtx.Type.Uses[fun.Sel].(*types.Var); variable {
+			return true
+		}
+		if iCtx.Type.Types[fun.X].IsType() {
+			return false
+		}
+		return isRuntimeValueExpr(iCtx, ast.Unparen(fun.X))
+	case *ast.IndexExpr:
+		return !iCtx.Type.Types[fun.Index].IsType()
+	case *ast.CallExpr, *ast.FuncLit, *ast.StarExpr, *ast.TypeAssertExpr, *ast.UnaryExpr:
+		return true
+	default:
+		return false
+	}
 }
 
 // isRuntimeValueExpr 判断表达式是否为运行时值（变量/字段/复杂表达式），
@@ -156,9 +310,9 @@ func isRuntimeValueExpr(iCtx *inst.InstContext, x ast.Expr) bool {
 // 统一处理 go f(args) 和 go func(){body}() 两种形式
 // argIdents: 已在父 goroutine 求值的临时变量引用，用于替换原始参数
 // recvIdent: 已在父 goroutine 求值的可调用值（无需捕获时为 nil）
-func wrapGoStmt(goStmt *ast.GoStmt, id uint64, argIdents []ast.Expr, recvIdent ast.Expr) *ast.GoStmt {
+func wrapGoStmt(goStmt *ast.GoStmt, id uint64, argIdents []ast.Expr, recvIdent ast.Expr, parentName string) *ast.GoStmt {
 	// _parentGid 形参
-	parentGidIdent := &ast.Ident{Name: "_parentGid"}
+	parentGidIdent := &ast.Ident{Name: parentName}
 	paramField := &ast.Field{
 		Names: []*ast.Ident{parentGidIdent},
 		Type:  &ast.Ident{Name: "uint64"},
@@ -171,7 +325,7 @@ func wrapGoStmt(goStmt *ast.GoStmt, id uint64, argIdents []ast.Expr, recvIdent a
 			Kind:     token.INT,
 			Value:    strconv.FormatUint(id, 10),
 		},
-		&ast.Ident{Name: "_parentGid"},
+		&ast.Ident{Name: parentName},
 	})
 
 	// defer gopie_goroutine.Exit(id)

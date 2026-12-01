@@ -25,6 +25,7 @@ func TestInstrumentedGoAndTestSemantics(t *testing.T) {
 import ("testing"; "sync")
 type counter struct { n int }
 func (c *counter) increment(done chan struct{}) { c.n++; close(done) }
+func identity[T any](v T) T { return v }
 func TestSemantics(check *testing.T) {
  var c counter
  done := make(chan struct{})
@@ -42,6 +43,38 @@ func TestSemantics(check *testing.T) {
  send := func(v uint64) { numbers <- v }
  go send(1)
  if <-numbers != 1 { check.Fatal("constant changed") }
+ tuple := func() (uint64, *int) { return 2, nil }
+ combined := func(v uint64, p *int) {
+   if p != nil { panic("nil changed") }
+   numbers <- v
+ }
+ go combined(tuple())
+ if <-numbers != 2 { check.Fatal("tuple call changed") }
+ go combined(3, (nil))
+ if <-numbers != 3 { check.Fatal("nil call changed") }
+ args := []uint64{4, 5}
+ sendFirst := func(vs ...uint64) { numbers <- vs[0] }
+ go sendFirst(args...)
+ if <-numbers != 4 { check.Fatal("variadic call changed") }
+ goto launch
+ launch:
+ go func() { go send(6) }()
+ if <-numbers != 6 { check.Fatal("labeled nested launch changed") }
+ goto doneLabel
+ go send(7)
+ doneLabel:
+ go send(8)
+ if <-numbers != 8 { check.Fatal("goto skipped or entered injected declarations") }
+ go combined(peerTuple())
+ if <-numbers != 9 { check.Fatal("sibling file tuple changed") }
+ useIdentity := func(f func(uint64) uint64) { numbers <- f(10) }
+ go useIdentity(identity)
+ if <-numbers != 10 { check.Fatal("generic function argument changed") }
+ select {
+ case <-stop:
+   go send(11)
+ }
+ if <-numbers != 11 { check.Fatal("launch inside select clause changed") }
  selected := make(chan int, 1)
  evaluations := 0
  channel := func() chan int { evaluations++; return selected }
@@ -63,6 +96,10 @@ func TestSemantics(check *testing.T) {
 }
 `
 	if err := os.WriteFile(file, []byte(source), 0644); err != nil {
+		t.Fatal(err)
+	}
+	peer := "package sample\nfunc peerTuple() (uint64, *int) { return 9, nil }\n"
+	if err := os.WriteFile(filepath.Join(dir, "peer.go"), []byte(peer), 0644); err != nil {
 		t.Fatal(err)
 	}
 	ctx, err := inst.NewInstContext(file)

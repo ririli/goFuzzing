@@ -357,6 +357,7 @@ func writeGoroutineEdges(w io.Writer, edges []goroutineEdge) error {
 // 格式：[COVERED] 或 [SUSPECT] gid1,gid2|file1:line1,file2:line2|confidence|sourceType;
 func PrintGoroutinePairs() {
 	if skipRecord {
+		printSpawnTraces()
 		return
 	}
 	disabled, err := inference.ProcessRules()
@@ -366,6 +367,7 @@ func PrintGoroutinePairs() {
 	}
 	time.Sleep(500 * time.Millisecond) // 等待子goroutine执行完毕
 
+	printSpawnTraces()
 	_ = writeGoroutineEdges(os.Stderr, tracker.snapshotEdges())
 
 	// Rule 0: 直接观测的时间重叠对 → [COVERED]

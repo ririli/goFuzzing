@@ -2,12 +2,15 @@ package inst
 
 import (
 	"go/ast"
+	"go/build"
 	"go/importer"
 	"go/parser"
 	"go/token"
 	"go/types"
 	"io/ioutil"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"toolkit/pkg/utils/hash"
 )
@@ -31,11 +34,7 @@ func NewInstContext(goSrcFile string) (*InstContext, error) {
 			log.Printf("'%s' type checker: %s", goSrcFile, err)
 		},
 	}
-	info := &types.Info{
-		Types: make(map[ast.Expr]types.TypeAndValue),
-		Defs:  make(map[*ast.Ident]types.Object),
-		Uses:  make(map[*ast.Ident]types.Object),
-	}
+	info := newTypeInfo()
 
 	conf.Check(astF.Name.Name, fs, []*ast.File{astF}, info)
 
@@ -48,6 +47,59 @@ func NewInstContext(goSrcFile string) (*InstContext, error) {
 		Metadata:        make(map[string]interface{}),
 		opid:            hash.Hash64(goSrcFile), // 使用64位hash作为ID前缀，避免跨文件碰撞
 	}, nil
+}
+
+// ResolvePackageTypes supplements single-file checking when a go statement
+// uses a sibling declaration, such as a function returning multiple values.
+func (ctx *InstContext) ResolvePackageTypes() {
+	dir, current := filepath.Dir(ctx.File), filepath.Base(ctx.File)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	files := []*ast.File{ctx.AstFile}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || name == current || !strings.HasSuffix(name, ".go") ||
+			(strings.HasSuffix(name, "_test.go") && !strings.HasSuffix(current, "_test.go")) {
+			continue
+		}
+		if match, err := build.Default.MatchFile(dir, name); err != nil || !match {
+			continue
+		}
+		peer, err := parser.ParseFile(ctx.FS, filepath.Join(dir, name), nil, parser.SkipObjectResolution)
+		if err != nil || peer.Name.Name != ctx.AstFile.Name.Name {
+			continue
+		}
+		// Sibling signatures suffice, including when another inst process has
+		// already wrapped the body with toolkit calls.
+		for _, decl := range peer.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				fn.Body = nil
+			}
+		}
+		files = append(files, peer)
+	}
+	if len(files) == 1 {
+		return
+	}
+	conf := types.Config{
+		Importer:                 importer.ForCompiler(ctx.FS, "source", nil),
+		DisableUnusedImportCheck: true,
+		Error:                    func(error) {},
+	}
+	info := newTypeInfo()
+	conf.Check(ctx.AstFile.Name.Name, ctx.FS, files, info)
+	ctx.Type = info
+}
+
+func newTypeInfo() *types.Info {
+	return &types.Info{
+		Types:     make(map[ast.Expr]types.TypeAndValue),
+		Defs:      make(map[*ast.Ident]types.Object),
+		Uses:      make(map[*ast.Ident]types.Object),
+		Instances: make(map[*ast.Ident]types.Instance),
+	}
 }
 
 // stripCommentsForInst 剥离普通注释，仅保留 //go: 编译指令（如 //go:build）。

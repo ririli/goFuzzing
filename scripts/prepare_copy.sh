@@ -23,6 +23,7 @@ copy_name=""
 mode=""
 force=false
 dry=false
+no_aftergo=false
 
 while (($# > 0)); do
     case "$1" in
@@ -31,18 +32,30 @@ while (($# > 0)); do
         --mode) mode=${2:?missing value for --mode}; shift 2 ;;
         --force) force=true; shift ;;
         --dry-run) dry=true; shift ;;
+        --no-aftergo) no_aftergo=true; shift ;;
         *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 
 [[ -n "$project_dir" && -n "$copy_name" && -n "$mode" ]] || {
-    echo "Usage: prepare_copy.sh --project-dir NAME --copy-name NAME --mode G|F [--force] [--dry-run]" >&2
+    echo "Usage: prepare_copy.sh --project-dir NAME --copy-name NAME --mode G|F [--force] [--dry-run] [--no-aftergo]" >&2
     exit 2
 }
 resolve_paths "$project_dir" "$copy_name" "$mode" || exit 1
 
 step=$(step_id "$copy_name" "$mode")
 gran=$(granularity_of "$mode") || exit 1
+if $no_aftergo && [[ "$gran" != "goroutine" ]]; then
+    echo "ERROR: --no-aftergo requires --mode G" >&2
+    exit 2
+fi
+inst_args=()
+aftergo=off
+if $no_aftergo; then
+    inst_args+=(--no-aftergo)
+elif [[ "$gran" == "goroutine" ]]; then
+    aftergo=on
+fi
 orig=$RESOLVED_ORIG
 copy=$RESOLVED_COPY
 
@@ -59,11 +72,23 @@ run() {
 }
 
 if [[ -f "$marker" ]] && ! $force; then
-    echo "SKIP: $step already prepared ($marker)"
+    recorded_aftergo=off
+    if grep -qx 'aftergo=on' "$marker"; then
+        recorded_aftergo=on
+    fi
+    if $no_aftergo && [[ "$recorded_aftergo" == "on" ]]; then
+        echo "ERROR: $step was prepared with AfterGo enabled. Prepare a fresh copy to change instrumentation." >&2
+        exit 2
+    fi
+    echo "SKIP: $step already prepared ($marker, aftergo=$recorded_aftergo)"
     exit 0
 fi
+if [[ -f "$marker" ]] && $force; then
+    retired_marker="$RETIRED_ROOT/${step}-prepared-$(date '+%Y%m%dT%H%M%S')"
+    run mv -- "$marker" "$retired_marker" || exit 1
+fi
 
-echo "=== prepare $step ($(log_ts)) gran=$gran ===" | tee -a "$prep_log"
+echo "=== prepare $step ($(log_ts)) gran=$gran aftergo=$aftergo ===" | tee -a "$prep_log"
 echo "orig=$orig copy=$copy" | tee -a "$prep_log"
 
 # 1) 留档旧副本
@@ -145,8 +170,10 @@ done
 
 # 5) 插桩（原地覆盖，不幂等，所以只能对全新副本执行）
 echo "=== instrument ($gran) ===" | tee -a "$prep_log"
-(cd "$GOPIE_ROOT" && run ./bin/fuzz --task inst --path "$copy" --granularity "$gran") >>"$prep_log" 2>&1
-echo "inst_rc=$?" | tee -a "$prep_log"
+(cd "$GOPIE_ROOT" && run ./bin/fuzz --task inst --path "$copy" --granularity "$gran" "${inst_args[@]}") >>"$prep_log" 2>&1
+inst_rc=$?
+echo "inst_rc=$inst_rc" | tee -a "$prep_log"
+((inst_rc == 0)) || exit "$inst_rc"
 
 # 6) 插桩之后才追加 require，再 tidy
 for gm in "${modfiles[@]}"; do
@@ -183,4 +210,7 @@ else
     ((nb > 0)) || { echo "PREPARE_FAIL: no test binaries built for $step" | tee -a "$prep_log"; exit 1; }
 fi
 
-$dry || { date '+%Y-%m-%d %H:%M:%S' >"$marker"; echo "PREPARE_OK $step" | tee -a "$prep_log"; }
+$dry || {
+    { date '+%Y-%m-%d %H:%M:%S'; printf 'aftergo=%s\n' "$aftergo"; } >"$marker"
+    echo "PREPARE_OK $step" | tee -a "$prep_log"
+}

@@ -276,6 +276,12 @@ func (p *TestPass) genTestDecl(iCtx *inst.InstContext, name string, fn *ast.Func
 		}
 	}
 
+	if p.Granularity != "function" {
+		wrapperStmts = append(wrapperStmts, NewArgCallExpr(GortImportName, "BindSpawnRoot", []ast.Expr{
+			&ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(testname)},
+		}))
+	}
+
 	block := &ast.BlockStmt{
 		List: append(wrapperStmts, testbodylst...),
 	}

@@ -23,6 +23,8 @@ type gortEdgeKey struct {
 // 对标 CorpusPair，但使用 GortPairInfo 替代 SuspiciousPairInfo
 type CorpusGort struct {
 	disabledInference inference.Disabled
+	spawn             *spawnCorpus
+	entry             *entryCorpus
 	sessionWork
 	mu              sync.RWMutex
 	CoveredConPairs map[string]*feedback.GortPairInfo // 已覆盖的goroutine并发对 (Rule 0直接观测)
@@ -180,6 +182,9 @@ func (p *CorpusGort) AddPair(feedPair []*feedback.GortPairInfo) {
 		}
 		key := feedback.GortPairKey(pair)
 		signalKey := unorderedPairIDs(pair.Gid1, pair.Gid2)
+		if p.entry != nil {
+			p.entry.addGroup(signalKey, pair.Confidence)
+		}
 		if pair.IsObserved {
 			if len(indexes.covered.byIDs[signalKey]) > 0 {
 				continue
@@ -328,7 +333,15 @@ func (p *CorpusGort) TryEndPreExec(maxRounds int) {
 	}
 
 	round := atomic.AddUint32(&p.preExecRound, 1)
-	total := len(p.CoveredConPairs) + len(p.SusConPairs) + len(p.edgeHits)
+	spawnPairs := 0
+	if p.spawn != nil {
+		spawnPairs = p.spawn.count()
+	}
+	entryPairs := 0
+	if p.entry != nil {
+		entryPairs = p.entry.count()
+	}
+	total := len(p.CoveredConPairs) + len(p.SusConPairs) + len(p.edgeHits) + spawnPairs + entryPairs
 
 	if total != p.prevPairTotal {
 		p.prevPairTotal = total
@@ -340,8 +353,8 @@ func (p *CorpusGort) TryEndPreExec(maxRounds int) {
 	if p.stableCount >= gortDefaultStableThreshold || int(round) >= maxRounds {
 		atomic.StoreUint32(p.phase, 1)
 		p.RefillTryPairs()
-		fmt.Printf("[PRESTAGE] Pre-execution finished, total gort pairs: cover=%d, suspect=%d, topology_edges=%d\n",
-			len(p.CoveredConPairs), len(p.SusConPairs), len(p.edgeHits))
+		fmt.Printf("[PRESTAGE] Pre-execution finished, total gort pairs: cover=%d, suspect=%d, topology_edges=%d, aftergo_pairs=%d, entry_groups=%d\n",
+			len(p.CoveredConPairs), len(p.SusConPairs), len(p.edgeHits), spawnPairs, entryPairs)
 	}
 }
 
@@ -356,7 +369,11 @@ func (p *CorpusGort) RefillTryPairs() {
 		return
 	}
 	p.TryPairs = make(map[string]*feedback.GortPairInfo)
-	candidates, ok := selectPairs(&p.sessionWork, p.SusConPairs, p.selectNum, p.gortScore)
+	legacy := p.SusConPairs
+	if p.entry != nil {
+		legacy = p.entry.legacyPairs(legacy)
+	}
+	candidates, ok := selectPairs(&p.sessionWork, legacy, p.selectNum, p.gortScore)
 	if !ok {
 		return
 	}
@@ -449,6 +466,9 @@ func (p *CorpusGort) addInferredPairIndexedLocked(indexes *pairIndexes[*feedback
 	}
 
 	signalKey := unorderedPairIDs(gid1, gid2)
+	if p.entry != nil {
+		p.entry.addGroup(signalKey, confidence)
+	}
 	if len(indexes.covered.byIDs[signalKey]) > 0 || len(indexes.infeasible.byIDs[signalKey]) > 0 {
 		return false
 	}

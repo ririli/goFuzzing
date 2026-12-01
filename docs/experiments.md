@@ -36,11 +36,17 @@ bash scripts/run_full.sh \
   --bin-dir /home/riri/projects/gopie/testbins/beegoG \
   --out-dir /home/riri/realProjects/BEEGO/beegoG/gopieRes \
   --granularity goroutine \
-  --timeout 300 --fuzz-time 1800 --recover-timeout 200 \
+  --timeout 300 --fuzz-time 2400 --recover-timeout 200 \
   --resume
 ```
 
 F 阶段对应使用 `--mode F`、`beegoF` 和 `--granularity function`，其余统一参数保持一致。构建、接线和插桩使用脚本，不手工重做已准备副本。
+
+G 模式新准备的源码默认包含 AfterGo 插桩。使用 `prepare_copy.sh --mode G --no-aftergo` 生成只有原入口控制点的 G 副本。单独插桩时，`inst` 和 `fuzz --task inst` 也接受 `--no-aftergo`。准备日志和 `.prepared` 会记录实际设置。旧标记沿用旧版入口插桩。继续已有实验时复用原副本和二进制，比较开关效果时分别从原始副本准备。
+
+AfterGo 的候选来自同一父实例按执行顺序创建的子协程。运行日志中的 `[AFTERGO_RESULT]` 记录目标创建序号和会合、超时、未匹配或中断的结果。会合表示两个 hook 到齐，缺陷仍由原有 race 和 panic 检测报告。已有旧版二进制可以继续使用原有入口与操作调度。
+
+G 模式的 `[GORT_INSTANCE_EDGE]` 供预执行构建动态创建路径，`[PRESTAGE]` 中的 `entry_groups` 记录能展开实例目标的组数。`[ENTRY_RESULT]` 记录普通入口目标的执行结果，`[ENTRY_REDUCTION]` 统计因直系创建关系跳过的目标。调试日志会列出具体被剪的目标。对照时在同一份已插桩二进制上用 `run_full.sh --no-entry-reduction` 关闭直系剪枝，保留实例级控制。使用独立结果目录，续跑沿用同一设置。
 
 推断规则消融可通过 `run_full.sh --disable-inference g-child,g-sibling-all` 关闭指定规则。G 模式支持 `g-parent`、`g-child`、`g-sibling`、`g-sibling-all`，F 模式支持 `f-caller`、`f-callee`。默认全部启用。使用同一版本源码构建 fuzzer 和被测二进制。已有插桩副本可重新编译。每组配置使用独立结果目录，续跑时传入相同的规则组合。
 

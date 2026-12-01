@@ -17,6 +17,7 @@ Options:
   --recover-timeout SECONDS Recovery timeout (default: 200)
   --feature MODE            full, nosched, random, or mu (default: full)
   --disable-inference LIST  Comma-separated inference rules to disable (default: all enabled)
+  --no-entry-reduction      Keep ancestor entry targets for G-mode comparison
   --seed N                  Selection seed for --feature random (default: 1)
   --test-filter REGEX       Run only tests whose original name matches REGEX
   --test-group-bin PATH     Test binary path relative to --bin-dir
@@ -35,6 +36,7 @@ fuzz_time_seconds=0
 recover_timeout_seconds=200
 feature=""
 disable_inference=""
+no_entry_reduction=false
 seed=""
 test_filter=""
 group_bin=""
@@ -53,6 +55,7 @@ while (($# > 0)); do
         --feature) feature=${2:?missing value for --feature}; shift 2 ;;
         --disable-inference) disable_inference=${2?missing value for --disable-inference}; shift 2 ;;
         --disable-inference=*) disable_inference=${1#*=}; shift ;;
+        --no-entry-reduction) no_entry_reduction=true; shift ;;
         --seed) seed=${2:?missing value for --seed}; shift 2 ;;
         --test-filter) test_filter=${2:?missing value for --test-filter}; shift 2 ;;
         --test-group-bin) group_bin=${2:?missing value for --test-group-bin}; shift 2 ;;
@@ -71,6 +74,10 @@ if [[ -z "$out_dir" ]]; then
 fi
 if [[ "$granularity" != "goroutine" && "$granularity" != "function" ]]; then
     echo "ERROR: --granularity must be goroutine or function" >&2
+    exit 2
+fi
+if $no_entry_reduction && [[ "$granularity" != "goroutine" ]]; then
+    echo "ERROR: --no-entry-reduction requires goroutine granularity" >&2
     exit 2
 fi
 
@@ -103,10 +110,20 @@ bin_dir=$(realpath -- "$bin_dir")
 out_dir=$(realpath -- "$out_dir")
 done_dir="$out_dir/.done"
 inference_config="$out_dir/.disabled-inference"
+entry_reduction_marker="$out_dir/.no-entry-reduction"
 if $resume; then
     recorded_inference=""
     if [[ -f "$inference_config" ]]; then
         recorded_inference=$(cat -- "$inference_config")
+    fi
+    recorded_no_entry_reduction=false
+    if [[ -f "$entry_reduction_marker" ]]; then
+        recorded_no_entry_reduction=true
+    fi
+    if [[ "$recorded_no_entry_reduction" != "$no_entry_reduction" ]] &&
+        [[ -n $(find "$out_dir" -mindepth 1 -maxdepth 1 ! -name '.disabled-inference.tmp.*' ! -name '.test-group-config' -print -quit) ]]; then
+        echo "ERROR: --resume requires the recorded entry reduction setting or a fresh --out-dir" >&2
+        exit 2
     fi
     if [[ "$recorded_inference" != "$disable_inference" ]] &&
         [[ -n $(find "$out_dir" -mindepth 1 -maxdepth 1 ! -name '.disabled-inference.tmp.*' ! -name '.test-group-config' -print -quit) ]]; then
@@ -190,6 +207,10 @@ elif [[ -f "$group_config" ]]; then
 fi
 
 echo "Disabled inference: ${disable_inference:-(none)}"
+entry_args=()
+if $no_entry_reduction; then
+    entry_args=(--no-entry-reduction)
+fi
 if $resume && [[ -f "$out_dir/PROJECT_COMPLETE" ]]; then
     echo "Already complete: $out_dir/PROJECT_COMPLETE"
     echo "All ${#bins[@]} binaries were processed in a previous run; drop PROJECT_COMPLETE to force a re-run."
@@ -199,6 +220,11 @@ fi
 if ! $resume; then
     rm -rf -- "$done_dir"
     rm -f -- "$out_dir/allpanic.txt" "$out_dir/alldatarace.txt" "$out_dir/PROJECT_COMPLETE"
+fi
+if $no_entry_reduction; then
+    touch -- "$entry_reduction_marker"
+elif ! $resume; then
+    rm -f -- "$entry_reduction_marker"
 fi
 if ! $resume || [[ ! -f "$inference_config" ]]; then
     config_tmp=$(mktemp -- "$inference_config.tmp.XXXXXX")
@@ -247,6 +273,7 @@ for bin in "${bins[@]}"; do
         --recovertimeout "$recover_timeout_seconds" \
         "${feature_args[@]}" \
         "${inference_args[@]}" \
+        "${entry_args[@]}" \
         "${seed_args[@]}" \
         "${filter_args[@]}" \
         "${group_args[@]}" \

@@ -14,6 +14,9 @@ func main() {
 	// 归一化颗粒度（大小写不敏感，支持 func 别名），后续一律使用归一化后的值
 	granularity := cmd.NormalizeGranularity(cmd.Opts.Granularity)
 	isFunc := granularity == "function"
+	if isFunc && cmd.Opts.NoAfterGo {
+		log.Fatal("--no-aftergo requires goroutine granularity")
+	}
 
 	if cmd.Opts.Dir != "" {
 		files := cmd.ListFiles(cmd.Opts.Dir, func(s string) bool {
@@ -27,7 +30,7 @@ func main() {
 			if isFunc {
 				reg.Register("func", func() inst.InstPass { return &passes.FunctionPass{} })
 			} else {
-				reg.Register("gort", func() inst.InstPass { return &passes.GoroutinePass{} })
+				reg.Register("gort", func() inst.InstPass { return &passes.GoroutinePass{DisableAfterGo: cmd.Opts.NoAfterGo} })
 			}
 			reg.Register("channel", func() inst.InstPass { return &passes.ChRecPass{} })
 			reg.Register("select", func() inst.InstPass { return &passes.SelectPass{} })
@@ -54,7 +57,7 @@ func main() {
 		if isFunc {
 			reg.Register("func", func() inst.InstPass { return &passes.FunctionPass{} })
 		} else {
-			reg.Register("gort", func() inst.InstPass { return &passes.GoroutinePass{} })
+			reg.Register("gort", func() inst.InstPass { return &passes.GoroutinePass{DisableAfterGo: cmd.Opts.NoAfterGo} })
 		}
 		reg.Register("channel", func() inst.InstPass { return &passes.ChRecPass{} })
 		reg.Register("select", func() inst.InstPass { return &passes.SelectPass{} })

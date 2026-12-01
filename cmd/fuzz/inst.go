@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 func executableName(name string) string {
@@ -31,11 +32,11 @@ func getInstPath() string {
 	return filepath.Join("bin", executableName("inst"))
 }
 
-func Inst(paths []string, check_pos string, granularity string) {
+func Inst(paths []string, check_pos string, granularity string, noAfterGo bool) error {
 	// 检查是否有文件需要处理
 	if len(paths) == 0 {
 		fmt.Println("No Go files found in the specified path")
-		return
+		return nil
 	}
 
 	resCh := make(chan string, len(paths))
@@ -50,7 +51,11 @@ func Inst(paths []string, check_pos string, granularity string) {
 	var failedFiles []string
 
 	dowork := func(path string) {
-		command := exec.Command(toolpath, "--file", path, "--checkpos", check_pos, "--granularity", granularity)
+		args := []string{"--file", path, "--checkpos", check_pos, "--granularity", granularity}
+		if noAfterGo {
+			args = append(args, "--no-aftergo")
+		}
+		command := exec.Command(toolpath, args...)
 		var out, out2 bytes.Buffer
 		command.Stdout = &out
 		command.Stderr = &out2
@@ -60,6 +65,7 @@ func Inst(paths []string, check_pos string, granularity string) {
 			result = fmt.Sprintf("Handle\t%s OK", path)
 		} else {
 			result = fmt.Sprintf("Handle\t%s FAIL", path)
+			fmt.Fprintf(os.Stderr, "%s: %v\n%s\n", path, err, strings.TrimSpace(out2.String()))
 		}
 		<-limit // 写入结果前先释放槽位，避免分发器死锁
 		resCh <- result
@@ -108,7 +114,10 @@ func Inst(paths []string, check_pos string, granularity string) {
 					}
 				}
 				fmt.Println("============================")
-				return
+				if failCount > 0 {
+					return fmt.Errorf("instrumentation failed for %d file(s)", failCount)
+				}
+				return nil
 			}
 			//default:
 		}

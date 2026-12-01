@@ -9,6 +9,7 @@ import (
 
 // ParseInput 解析环境变量Input中的调度配置
 func ParseInput() {
+	parseSpawnInput()
 	input_susPairs := os.Getenv("Input")
 	if input_susPairs != "" {
 		ParsePairs(input_susPairs)

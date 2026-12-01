@@ -105,6 +105,9 @@ func Run(t *testing.T, mode string) {
 	})
 	for i, name := range members {
 		t.Run(name, func(child *testing.T) {
+			if !replay && mode == "goroutine" {
+				goroutine.BindSpawnRoot(child.Name())
+			}
 			child.Cleanup(func() {
 				resultsMu.Lock()
 				defer resultsMu.Unlock()

@@ -1,0 +1,90 @@
+package goroutine
+
+import (
+	"reflect"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"toolkit/internal/aftergo"
+)
+
+func TestAfterGoEarlierChildStaysWithItsParent(t *testing.T) {
+	run := &spawnRun{
+		trace:   true,
+		target:  aftergo.Target{ChildSite: 11, ChildSeq: 1, AfterSite: 22, AfterSeq: 2},
+		gate:    &barrierGate{release: make(chan struct{})},
+		timeout: time.Second,
+	}
+	child := run.prepare(11, 41)
+	AfterGo(child)
+	otherChild := run.prepare(11, 42)
+	AfterGo(otherChild)
+	ChildSpawnEntry(otherChild)
+	if got := atomic.LoadInt32(&run.gate.arrived); got != 0 {
+		t.Fatalf("other child reached the selected gate: %d", got)
+	}
+	done := make(chan struct{})
+	go func() {
+		ChildSpawnEntry(child)
+		close(done)
+	}()
+	waitForSpawnSide(t, run.gate, 1)
+	AfterGo(run.prepare(22, 42))
+	if got := atomic.LoadInt32(&run.gate.arrived); got != 1 {
+		t.Fatalf("other parent released the selected gate: %d", got)
+	}
+	AfterGo(run.prepare(22, 41))
+	<-done
+	if got := atomic.LoadInt32(&run.gate.arrived); got != 3 {
+		t.Fatalf("selected earlier pair did not rendezvous: %d", got)
+	}
+	if sites := child.parent.sites; !reflect.DeepEqual(sites, []uint64{11, 22}) {
+		t.Fatalf("parent sites = %v", sites)
+	}
+}
+
+func TestAfterGoParentCanArriveFirst(t *testing.T) {
+	run := &spawnRun{
+		target:  aftergo.Target{ChildSite: 11, ChildSeq: 2, AfterSite: 11, AfterSeq: 2},
+		gate:    &barrierGate{release: make(chan struct{})},
+		timeout: time.Second,
+	}
+	ChildSpawnEntry(run.prepare(11, 41))
+	second := run.prepare(11, 41)
+	done := make(chan struct{})
+	go func() {
+		AfterGo(second)
+		close(done)
+	}()
+	waitForSpawnSide(t, run.gate, 2)
+	ChildSpawnEntry(second)
+	<-done
+	if got := atomic.LoadInt32(&run.gate.arrived); got != 3 {
+		t.Fatalf("second launch did not rendezvous: %d", got)
+	}
+}
+
+func TestAfterGoTimeoutReleasesChild(t *testing.T) {
+	run := &spawnRun{
+		target:  aftergo.Target{ChildSite: 11, ChildSeq: 1, AfterSite: 22, AfterSeq: 2},
+		gate:    &barrierGate{release: make(chan struct{})},
+		timeout: time.Millisecond,
+	}
+	ChildSpawnEntry(run.prepare(11, 41))
+	AfterGo(run.prepare(22, 41))
+	if got := atomic.LoadInt32(&run.gate.arrived); got != 4 {
+		t.Fatalf("late parent changed the timeout result: %d", got)
+	}
+}
+
+func waitForSpawnSide(t *testing.T, gate *barrierGate, want int32) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for atomic.LoadInt32(&gate.arrived) != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("gate did not reach side %d", want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
