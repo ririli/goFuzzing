@@ -41,7 +41,7 @@ GoPie 是 Go 并发缺陷实验的研究原型，通过 AST 插桩 + 调度搜�
 ```bash
 ./bin/fuzz --task full --path "$test_bin" \
   --test-group '^TestParallelPredefinedRequest[1-5]$' \
-  --granularity goroutine --timeout 300 --fuzztime 1800 --recovertimeout 200
+  --granularity goroutine --timeout 300 --fuzztime 2400 --recovertimeout 200
 ```
 
 正则匹配原始测试名。匹配到的测试作为一个 fuzz 会话，每轮在同一新进程中以子测试运行。其他测试按原流程单独运行。组内并行仍受 Go 的 `test.parallel` 限制。

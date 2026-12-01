@@ -29,7 +29,7 @@ SERIAL_MODES=(G F)
 
 # 统一时间参数（见 AGENTS.md 实验时间标准）
 RUN_TIMEOUT=300
-RUN_FUZZ_TIME=1800
+RUN_FUZZ_TIME=2400
 RUN_RECOVER_TIMEOUT=200
 
 # 需要从 G/F 副本物理移走的嵌套 module（实测测试包数为 0 或与并发实验无关）。

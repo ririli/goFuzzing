@@ -15,7 +15,7 @@ Options:
   --bin-dir-f DIR          function 模式测试二进制目录
   --bin-dir-g DIR          goroutine 模式测试二进制目录
   --timeout SECONDS        单次执行超时（默认: 300）
-  --fuzz-time SECONDS      单个测试 fuzz 总时长（默认: 1800）
+  --fuzz-time SECONDS      单个测试 fuzz 总时长（默认: 2400）
   --recover-timeout SEC    panic 后恢复超时（默认: 200）
   -h, --help               显示帮助
 
@@ -36,7 +36,7 @@ projects_root="/home/riri/realProjects"
 bin_dir_f=""
 bin_dir_g=""
 timeout_seconds=300
-fuzz_time_seconds=1800
+fuzz_time_seconds=2400
 recover_timeout_seconds=200
 
 while (($# > 0)); do
