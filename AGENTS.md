@@ -5,6 +5,7 @@ GoPie 是用于并发缺陷研究的 Go 原型，通过 AST 插桩和调度搜�
 ## 交互与修改
 
 - 用中文回复，以实际代码行为为准；修改保持范围小，复用现有结构。
+- 远程仓库只用 GitHub（`origin` 为 `git@github.com:ririli/goFuzzing.git`），主线 `main`，开发分支 `deve` 跟踪 `origin/deve`；gitee 镜像与 `master` 分支已于 2026-12-07 弃用，避免双远端不同步。Windows 与 WSL 均已配置 GitHub SSH 访问（`~/.ssh/id_rsa`），两端 `origin` 均指向 GitHub。
 - 插桩会原地覆盖源码且不幂等。只对备份后的实验副本执行，禁止插桩 `testdata/gobench/nonblocking_origin` 或未备份源码。
 - 不把已有 `bin/`、`testbins/` 当作当前源码的可靠构建产物；`raceResult/`、`zgortResult/` 等旧目录也不能直接作为本次实验依据。
 - Windows 端需要 Go 而当前工具链不可用或版本不合适时，检查 `D:\Program Files\GO`。
