@@ -11,15 +11,14 @@ import (
 
 type spawnPairKey struct {
 	owner, afterSite, childSite uint64
-	earlier                     bool
 }
 
 func (k spawnPairKey) String() string {
-	return fmt.Sprintf("%d/%d/%d/%t", k.owner, k.afterSite, k.childSite, k.earlier)
+	return fmt.Sprintf("%d/%d/%d", k.owner, k.afterSite, k.childSite)
 }
 
 func spawnKey(t aftergo.Target) spawnPairKey {
-	return spawnPairKey{t.Owner, t.AfterSite, t.ChildSite, t.ChildSeq < t.AfterSeq}
+	return spawnPairKey{t.Owner, t.AfterSite, t.ChildSite}
 }
 
 type spawnTraceKey struct {
@@ -103,7 +102,6 @@ func (p *spawnCorpus) addTrace(trace aftergo.Trace) {
 		if p.canceled() {
 			return
 		}
-		p.addCandidate(spawnPairKey{trace.Owner, afterSite, afterSite, false}, sequence)
 		afterPositions := sequence.positions[afterSite]
 		lastAfter := afterPositions[len(afterPositions)-1]
 		for _, childSite := range sites {
@@ -111,7 +109,7 @@ func (p *spawnCorpus) addTrace(trace aftergo.Trace) {
 				return
 			}
 			if sequence.positions[childSite][0] < lastAfter {
-				p.addCandidate(spawnPairKey{trace.Owner, afterSite, childSite, true}, sequence)
+				p.addCandidate(spawnPairKey{trace.Owner, afterSite, childSite}, sequence)
 			}
 		}
 	}
@@ -181,15 +179,11 @@ func (p *spawnCorpus) chooseSelector(candidate *spawnCandidate) (aftergo.Target,
 			if p.canceled() {
 				return aftergo.Target{}, false
 			}
-			children := sequence.positions[key.childSite]
-			if !key.earlier {
-				children = []int{afterSeq}
-			}
-			for _, childSeq := range children {
+			for _, childSeq := range sequence.positions[key.childSite] {
 				if p.canceled() {
 					return aftergo.Target{}, false
 				}
-				if key.earlier && childSeq >= afterSeq {
+				if childSeq >= afterSeq {
 					break
 				}
 				target := aftergo.Target{Owner: key.owner, OwnerPath: sequence.ownerPath, ChildSite: key.childSite, ChildSeq: childSeq,
@@ -252,11 +246,11 @@ func (p *spawnCorpus) boostNeighbors(candidate *spawnCandidate, target aftergo.T
 				return
 			}
 			seq := index + 1
-			if seq <= target.AfterSeq {
-				p.all[spawnPairKey{target.Owner, target.AfterSite, site, seq < target.AfterSeq}].boost = true
+			if seq < target.AfterSeq {
+				p.all[spawnPairKey{target.Owner, target.AfterSite, site}].boost = true
 			}
 			if seq > target.AfterSeq {
-				p.all[spawnPairKey{target.Owner, site, target.ChildSite, true}].boost = true
+				p.all[spawnPairKey{target.Owner, site, target.ChildSite}].boost = true
 			}
 		}
 	}

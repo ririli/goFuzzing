@@ -46,11 +46,12 @@ func TestAfterGoEarlierChildStaysWithItsParent(t *testing.T) {
 
 func TestAfterGoParentCanArriveFirst(t *testing.T) {
 	run := &spawnRun{
-		target:  aftergo.Target{ChildSite: 11, ChildSeq: 2, AfterSite: 11, AfterSeq: 2},
+		target:  aftergo.Target{ChildSite: 11, ChildSeq: 1, AfterSite: 11, AfterSeq: 2},
 		gate:    &barrierGate{release: make(chan struct{})},
 		timeout: time.Second,
 	}
-	ChildSpawnEntry(run.prepare(11, 41))
+	first := run.prepare(11, 41)
+	AfterGo(first)
 	second := run.prepare(11, 41)
 	done := make(chan struct{})
 	go func() {
@@ -58,7 +59,7 @@ func TestAfterGoParentCanArriveFirst(t *testing.T) {
 		close(done)
 	}()
 	waitForSpawnSide(t, run.gate, 2)
-	ChildSpawnEntry(second)
+	ChildSpawnEntry(first)
 	<-done
 	if got := atomic.LoadInt32(&run.gate.arrived); got != 3 {
 		t.Fatalf("second launch did not rendezvous: %d", got)

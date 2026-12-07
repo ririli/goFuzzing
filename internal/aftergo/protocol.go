@@ -38,7 +38,7 @@ type Target struct {
 func (t Target) Valid() bool {
 	return t.ChildSite != 0 && t.AfterSite != 0 && t.ChildSeq > 0 &&
 		(t.OwnerPath == "" || t.OwnerPath.Valid() && t.OwnerPath.Site() == t.Owner) &&
-		(t.ChildSeq < t.AfterSeq || (t.ChildSeq == t.AfterSeq && t.ChildSite == t.AfterSite))
+		t.ChildSeq < t.AfterSeq
 }
 
 func (t Target) String() string {

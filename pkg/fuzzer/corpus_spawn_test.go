@@ -9,12 +9,13 @@ import (
 	"toolkit/internal/aftergo"
 )
 
-func TestSpawnCorpusKeepsSameAndEarlierOccurrences(t *testing.T) {
+func TestSpawnCorpusKeepsOnlyEarlierOccurrences(t *testing.T) {
 	pool := newSpawnCorpus(context.Background())
 	for _, trace := range []aftergo.Trace{
 		{Owner: 100, Instance: 1, Sites: []uint64{11, 11, 22}},
 		{Owner: 100, Instance: 2, Sites: []uint64{11, 11, 22}},
 		{Owner: 100, Instance: 3, Sites: []uint64{33}},
+		{Owner: 100, Instance: 4, Sites: []uint64{44, 55, 66}},
 	} {
 		pool.addTrace(trace)
 	}
@@ -29,8 +30,8 @@ func TestSpawnCorpusKeepsSameAndEarlierOccurrences(t *testing.T) {
 		targets[*target] = true
 	}
 	want := make(map[aftergo.Target]bool)
-	for _, occurrence := range [][4]int{{11, 1, 11, 1}, {11, 2, 11, 2}, {11, 1, 11, 2},
-		{22, 3, 22, 3}, {11, 1, 22, 3}, {11, 2, 22, 3}, {33, 1, 33, 1}} {
+	for _, occurrence := range [][4]int{{11, 1, 11, 2}, {11, 1, 22, 3}, {11, 2, 22, 3},
+		{44, 1, 55, 2}, {44, 1, 66, 3}, {55, 2, 66, 3}} {
 		want[aftergo.Target{
 			Owner: 100, ChildSite: uint64(occurrence[0]), ChildSeq: occurrence[1],
 			AfterSite: uint64(occurrence[2]), AfterSeq: occurrence[3],
