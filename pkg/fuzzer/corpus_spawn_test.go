@@ -3,42 +3,32 @@ package fuzzer
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"testing"
 
 	"toolkit/internal/aftergo"
 )
 
-func TestSpawnCorpusKeepsOnlyEarlierOccurrences(t *testing.T) {
-	pool := newSpawnCorpus(context.Background())
-	for _, trace := range []aftergo.Trace{
-		{Owner: 100, Instance: 1, Sites: []uint64{11, 11, 22}},
-		{Owner: 100, Instance: 2, Sites: []uint64{11, 11, 22}},
-		{Owner: 100, Instance: 3, Sites: []uint64{33}},
-		{Owner: 100, Instance: 4, Sites: []uint64{44, 55, 66}},
-	} {
-		pool.addTrace(trace)
-	}
-	if got := pool.count(); got != 5 {
-		t.Fatalf("static candidates = %d, want 5", got)
-	}
-	var targets = make(map[aftergo.Target]bool)
-	for target := pool.get(); target != nil; target = pool.get() {
-		if targets[*target] || !pool.apply(*target, aftergo.Covered) {
-			t.Fatalf("duplicate or unrecognized target: %v", target)
+func TestSpawnCorpusDeduplicatesInFlightAndExhaustedTargets(t *testing.T) {
+	root := aftergo.RootPath("TestSpawn")
+	target := aftergo.Target{OwnerPath: root, AfterSite: 22, AfterSeq: 2, EntryPath: root.Child(11, 1)}
+	pool := newSpawnCorpus(t.Context())
+	pool.add(target)
+	for range gortMaxTimeouts {
+		selected := pool.get()
+		if selected == nil || *selected != target {
+			t.Fatalf("selected %v, want %v", selected, target)
 		}
-		targets[*target] = true
+		pool.add(target)
+		if duplicate := pool.get(); duplicate != nil {
+			t.Fatalf("dispatched %v while the target was in flight", duplicate)
+		}
+		if pool.apply(target, aftergo.Timeout) || pool.apply(target, aftergo.Covered) {
+			t.Fatal("an unsuccessful attempt or duplicate result was accepted as coverage")
+		}
 	}
-	want := make(map[aftergo.Target]bool)
-	for _, occurrence := range [][4]int{{11, 1, 11, 2}, {11, 1, 22, 3}, {11, 2, 22, 3},
-		{44, 1, 55, 2}, {44, 1, 66, 3}, {55, 2, 66, 3}} {
-		want[aftergo.Target{
-			Owner: 100, ChildSite: uint64(occurrence[0]), ChildSeq: occurrence[1],
-			AfterSite: uint64(occurrence[2]), AfterSeq: occurrence[3],
-		}] = true
-	}
-	if !reflect.DeepEqual(targets, want) {
-		t.Fatalf("targets = %v, want %v", targets, want)
+	pool.add(target)
+	if duplicate := pool.get(); duplicate != nil || pool.count() != 1 {
+		t.Fatalf("exhausted target was requeued: %v", duplicate)
 	}
 }
 

@@ -23,6 +23,7 @@ type gortEdgeKey struct {
 // 对标 CorpusPair，但使用 GortPairInfo 替代 SuspiciousPairInfo
 type CorpusGort struct {
 	disabledInference inference.Disabled
+	coverage          *pairCoverage
 	spawn             *spawnCorpus
 	entry             *entryCorpus
 	sessionWork
@@ -519,19 +520,28 @@ func (p *CorpusGort) inferFromAnchorIndexedLocked(indexes *pairIndexes[*feedback
 	if p.canceled() {
 		return 0
 	}
-	if anchor == nil || anchor.Gid1 == 0 || anchor.Gid2 == 0 || anchor.Gid1 == anchor.Gid2 {
+	if anchor == nil || anchor.Gid1 == 0 || anchor.Gid2 == 0 || anchor.Gid1 == anchor.Gid2 || anchor.SourceType == instanceCoverageSource {
 		return 0
 	}
 
 	changed := 0
+	evidence := p.coverage.anchor(unorderedPairIDs(anchor.Gid1, anchor.Gid2), anchor.SourceType)
+	add := func(first, second uint64, confidence float64, source string, rule inference.Rule) {
+		if first != second {
+			p.coverage.generateSite(unorderedPairIDs(first, second), pairOrigin{rule, evidence})
+		}
+		if p.addInferredPairIndexedLocked(indexes, first, second, confidence, source) {
+			changed++
+		}
+	}
 	inferSide := func(gid, other uint64) {
 		if !p.disabledInference.Has(inference.GParent) || !p.disabledInference.Has(inference.GSibling) {
 			for parent := range p.parents[gid] {
 				if p.canceled() {
 					return
 				}
-				if !p.disabledInference.Has(inference.GParent) && p.addInferredPairIndexedLocked(indexes, parent, other, 0.5, "fuzz_inferred_adjacent") {
-					changed++
+				if !p.disabledInference.Has(inference.GParent) {
+					add(parent, other, 0.5, "fuzz_inferred_adjacent", inference.GParent)
 				}
 				if !p.disabledInference.Has(inference.GSibling) {
 					for sibling := range p.children[parent] {
@@ -541,9 +551,7 @@ func (p *CorpusGort) inferFromAnchorIndexedLocked(indexes *pairIndexes[*feedback
 						if sibling == gid {
 							continue
 						}
-						if p.addInferredPairIndexedLocked(indexes, sibling, other, 0.5, "fuzz_inferred_sibling") {
-							changed++
-						}
+						add(sibling, other, 0.5, "fuzz_inferred_sibling", inference.GSibling)
 					}
 				}
 			}
@@ -553,9 +561,7 @@ func (p *CorpusGort) inferFromAnchorIndexedLocked(indexes *pairIndexes[*feedback
 				if p.canceled() {
 					return
 				}
-				if p.addInferredPairIndexedLocked(indexes, child, other, 0.3, "fuzz_inferred_adjacent") {
-					changed++
-				}
+				add(child, other, 0.3, "fuzz_inferred_adjacent", inference.GChild)
 			}
 		}
 	}
@@ -583,6 +589,14 @@ func (p *CorpusGort) inferFromAllCoveredLocked() int {
 // ApplySignals 应用goroutine调度有效性信号
 // 返回本轮新覆盖的 goroutine 对（从 SusConPairs → CoveredConPairs）
 func (p *CorpusGort) ApplySignals(signals []*feedback.CoverageSignal) []*feedback.GortPairInfo {
+	return p.applySignals(signals, pairIDs{})
+}
+
+const instanceCoverageSource = "fuzz_verified_instance"
+
+// Instance coverage is shared with the legacy bookkeeping and operation
+// search, but its mutation uses the matching execution's tree.
+func (p *CorpusGort) applySignals(signals []*feedback.CoverageSignal, instancePair pairIDs) []*feedback.GortPairInfo {
 	if !p.lock(&p.mu) {
 		return nil
 	}
@@ -593,7 +607,10 @@ func (p *CorpusGort) ApplySignals(signals []*feedback.CoverageSignal) []*feedbac
 		return nil
 	}
 
-	coveredSigKeys := make(map[pairIDs]struct{})
+	coveredSigKeys := make(map[pairIDs]string)
+	if instancePair != (pairIDs{}) {
+		coveredSigKeys[instancePair] = instanceCoverageSource
+	}
 	timeoutSigKeys := make(map[pairIDs]struct{})
 	for _, sig := range signals {
 		if p.canceled() {
@@ -607,7 +624,7 @@ func (p *CorpusGort) ApplySignals(signals []*feedback.CoverageSignal) []*feedbac
 		}
 		sk := unorderedPairIDs(sig.PreID, sig.NextID)
 		if sig.Success {
-			coveredSigKeys[sk] = struct{}{}
+			coveredSigKeys[sk] = "fuzz_verified"
 		} else {
 			timeoutSigKeys[sk] = struct{}{}
 		}
@@ -667,8 +684,8 @@ func (p *CorpusGort) ApplySignals(signals []*feedback.CoverageSignal) []*feedbac
 		}
 		pair.Confidence = 1.0
 		pair.IsObserved = true
-		pair.SourceType = "fuzz_verified"
 		signalKey := unorderedPairIDs(pair.Gid1, pair.Gid2)
+		pair.SourceType = coveredSigKeys[signalKey]
 		indexes.suspects.remove(&p.sessionWork, signalKey, p.pairTimeouts, p.TryPairs)
 		indexes.infeasible.remove(&p.sessionWork, signalKey, nil, nil)
 		if p.canceled() {

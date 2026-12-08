@@ -24,6 +24,7 @@ type funcEdgeKey struct {
 // 对标 CorpusGort，但使用函数 ID（SuspiciousPairInfo）
 // 而非 goroutine ID（GortPairInfo）。
 type CorpusFunc struct {
+	coverage          *pairCoverage
 	disabledInference inference.Disabled
 	sessionWork
 	mu              sync.RWMutex
@@ -483,15 +484,22 @@ func (p *CorpusFunc) inferFromAnchorIndexedLocked(indexes *pairIndexes[*feedback
 	}
 
 	changed := 0
+	evidence := p.coverage.anchor(unorderedPairIDs(anchor.FuncID1, anchor.FuncID2), anchor.SourceType)
+	add := func(first, second uint64, confidence float64, rule inference.Rule) {
+		if first != second {
+			p.coverage.generateSite(unorderedPairIDs(first, second), pairOrigin{rule, evidence})
+		}
+		if p.addInferredPairIndexedLocked(indexes, first, second, confidence, "fuzz_inferred_adjacent") {
+			changed++
+		}
+	}
 	inferSide := func(fid, other uint64) {
 		if !p.disabledInference.Has(inference.FCaller) {
 			for caller := range p.callers[fid] {
 				if p.canceled() {
 					return
 				}
-				if p.addInferredPairIndexedLocked(indexes, caller, other, 0.5, "fuzz_inferred_adjacent") {
-					changed++
-				}
+				add(caller, other, 0.5, inference.FCaller)
 			}
 		}
 		if !p.disabledInference.Has(inference.FCallee) {
@@ -499,9 +507,7 @@ func (p *CorpusFunc) inferFromAnchorIndexedLocked(indexes *pairIndexes[*feedback
 				if p.canceled() {
 					return
 				}
-				if p.addInferredPairIndexedLocked(indexes, callee, other, 0.3, "fuzz_inferred_adjacent") {
-					changed++
-				}
+				add(callee, other, 0.3, inference.FCallee)
 			}
 		}
 	}

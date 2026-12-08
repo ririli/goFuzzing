@@ -79,6 +79,57 @@ func TestAfterGoTimeoutReleasesChild(t *testing.T) {
 	}
 }
 
+func TestAfterGoMatchesDescendantInEitherArrivalOrder(t *testing.T) {
+	for _, entryFirst := range []bool{false, true} {
+		name := "after-first"
+		if entryFirst {
+			name = "entry-first"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := aftergo.RootPath("Test")
+			owner := root.Child(10, 1)
+			entry := owner.Child(11, 1).Child(22, 1)
+			run := &spawnRun{
+				target:  aftergo.Target{Owner: 10, OwnerPath: owner, AfterSite: 11, AfterSeq: 1, EntryPath: entry},
+				gate:    &barrierGate{release: make(chan struct{})},
+				timeout: 3 * time.Second,
+			}
+			run.parents.Store(41, &spawnParent{instance: 41, path: root})
+			run.enterChild(run.prepare(10, 41), 42)
+			run.enterChild(run.prepare(10, 41), 43)
+
+			wrongAfter := run.prepare(11, 43)
+			run.enterChild(wrongAfter, 44)
+			run.enterChild(run.prepare(22, 44), 45)
+			AfterGo(wrongAfter)
+			if got := atomic.LoadInt32(&run.gate.arrived); got != 0 {
+				t.Fatalf("another instance of the same launch site reached the gate: %d", got)
+			}
+
+			rightAfter := run.prepare(11, 42)
+			run.enterChild(rightAfter, 46)
+			rightEntry := run.prepare(22, 46)
+			first := func() { AfterGo(rightAfter) }
+			second := func() { run.enterChild(rightEntry, 47) }
+			side := int32(2)
+			if entryFirst {
+				first, second, side = second, first, 1
+			}
+			done := make(chan struct{})
+			go func() {
+				first()
+				close(done)
+			}()
+			waitForSpawnSide(t, run.gate, side)
+			second()
+			<-done
+			if got := atomic.LoadInt32(&run.gate.arrived); got != 3 || run.bound.Load() != 42 || run.childID.Load() != 47 {
+				t.Fatalf("wrong rendezvous: state=%d owner=%d entry=%d", got, run.bound.Load(), run.childID.Load())
+			}
+		})
+	}
+}
+
 func waitForSpawnSide(t *testing.T, gate *barrierGate, want int32) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)

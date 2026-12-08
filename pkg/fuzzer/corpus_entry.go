@@ -8,18 +8,23 @@ import (
 	"sync/atomic"
 
 	"toolkit/internal/aftergo"
+	"toolkit/internal/inference"
 	"toolkit/pkg/feedback"
 )
 
 type entryWitness struct {
 	left, right []aftergo.Path
 	i, j        int
+	at          uint64
 }
 
 type entryGroup struct {
 	ids        pairIDs
 	confidence float64
 	witnesses  []entryWitness
+	exact      []aftergo.EntryTarget
+	hasExact   bool
+	seeded     bool
 	next       int
 	dispatches int
 	retries    map[aftergo.EntryTarget]struct{}
@@ -37,6 +42,7 @@ type entryCorpus struct {
 	logPruned  bool
 	pruned     atomic.Uint64
 	seenGroups atomic.Uint64
+	coverage   *pairCoverage
 	seen       map[string]struct{}
 	bySite     map[uint64][]map[uint64][]aftergo.Path
 	groups     map[uint64]map[uint64]*entryGroup // sorted first GID -> second GID -> group
@@ -53,47 +59,9 @@ func newEntryCorpus(ctx context.Context, reduce bool) *entryCorpus {
 	}
 }
 
-// addTrace validates parent links inside one execution. Exact targets are
-// drawn from a single witness so unrelated executions cannot supply its sides.
-func (p *entryCorpus) addTrace(edges []aftergo.EntryEdge) bool {
-	if len(edges) == 0 || p.canceled() {
-		return false
-	}
-	byInstance := make(map[int]aftergo.EntryEdge, len(edges))
-	for _, edge := range edges {
-		if p.canceled() {
-			return false
-		}
-		parent := edge.Path.Parent()
-		if edge.Parent > 0 && edge.Child > 0 && edge.Parent != edge.Child &&
-			parent.Child(edge.Site, edge.Seq) == edge.Path && edge.Path != "" && edge.Path.Valid() {
-			byInstance[edge.Child] = edge
-		}
-	}
-	valid := make(map[int]bool, len(byInstance))
-	var complete func(aftergo.EntryEdge) bool
-	complete = func(edge aftergo.EntryEdge) bool {
-		if p.canceled() {
-			return false
-		}
-		if result, seen := valid[edge.Child]; seen {
-			return result
-		}
-		parent := edge.Path.Parent()
-		result := parent.Parent() == ""
-		if !result {
-			creator, ok := byInstance[edge.Parent]
-			result = ok && creator.Path == parent && complete(creator)
-		}
-		valid[edge.Child] = result
-		return result
-	}
-	paths := make(map[aftergo.Path]uint64, len(byInstance))
-	for _, edge := range byInstance {
-		if complete(edge) {
-			paths[edge.Path] = edge.Site
-		}
-	}
+// All paths in a witness come from the same observed execution.
+func (p *entryCorpus) addTrace(tree instanceTree) bool {
+	paths := tree.edges
 	if len(paths) < 2 || p.canceled() {
 		return false
 	}
@@ -112,7 +80,7 @@ func (p *entryCorpus) addTrace(edges []aftergo.EntryEdge) bool {
 	p.seen[key] = struct{}{}
 	sites := make(map[uint64][]aftergo.Path)
 	for _, path := range ordered {
-		site := paths[aftergo.Path(path)]
+		site := paths[aftergo.Path(path)].Site
 		sites[site] = append(sites[site], aftergo.Path(path))
 	}
 	changed := false
@@ -125,7 +93,7 @@ func (p *entryCorpus) addTrace(edges []aftergo.EntryEdge) bool {
 		}
 		p.bySite[site] = append(p.bySite[site], sites)
 		for _, group := range p.groups[site] {
-			if p.addWitness(group, sites) {
+			if group.seeded && p.addWitness(group, sites) {
 				changed = true
 			}
 		}
@@ -137,7 +105,8 @@ func (p *entryCorpus) addWitness(group *entryGroup, sites map[uint64][]aftergo.P
 	if !group.addWitness(sites) {
 		return false
 	}
-	if len(group.witnesses) == 1 {
+	group.witnesses[len(group.witnesses)-1].at = p.coverage.tick()
+	if len(group.witnesses) == 1 && !group.hasExact {
 		p.seenGroups.Add(1)
 	}
 	p.pending[pairSignalKey(group.ids.first, group.ids.second)] = group
@@ -166,6 +135,20 @@ func (p *entryCorpus) addGroup(ids pairIDs, confidence float64) {
 }
 
 func (p *entryCorpus) addGroupLocked(ids pairIDs, confidence float64) {
+	group := p.group(ids, confidence)
+	if group.seeded {
+		return
+	}
+	group.seeded = true
+	for _, sites := range p.bySite[ids.first] {
+		if p.canceled() {
+			return
+		}
+		p.addWitness(group, sites)
+	}
+}
+
+func (p *entryCorpus) group(ids pairIDs, confidence float64) *entryGroup {
 	groups := p.groups[ids.first]
 	if groups == nil {
 		groups = make(map[uint64]*entryGroup)
@@ -173,16 +156,50 @@ func (p *entryCorpus) addGroupLocked(ids pairIDs, confidence float64) {
 	}
 	if group := groups[ids.second]; group != nil {
 		group.confidence = max(group.confidence, confidence)
-		return
+		return group
 	}
 	group := &entryGroup{ids: ids, confidence: confidence}
 	groups[ids.second] = group
-	for _, sites := range p.bySite[ids.first] {
-		if p.canceled() {
-			return
-		}
-		p.addWitness(group, sites)
+	return group
+}
+
+func (p *entryCorpus) addTarget(target aftergo.EntryTarget, confidence float64, rule inference.Rule) {
+	if !target.Valid() || !p.lock(&p.mu) {
+		return
 	}
+	defer p.mu.Unlock()
+	_, seen := p.tried[target]
+	if p.reduce && target.AncestorPair() {
+		if !seen {
+			p.prune(target)
+		}
+		return
+	}
+	p.coverage.generateEntry(target, rule)
+	if seen {
+		return
+	}
+	ids := unorderedPairIDs(target.Left.Site(), target.Right.Site())
+	group := p.group(ids, confidence)
+	if !group.hasExact && len(group.witnesses) == 0 {
+		p.seenGroups.Add(1)
+	}
+	group.hasExact = true
+	group.exact = append(group.exact, target)
+	p.tried[target] = entryAttempt{}
+	p.pending[pairSignalKey(ids.first, ids.second)] = group
+}
+
+func (p *entryCorpus) prune(target aftergo.EntryTarget) bool {
+	if !p.reduce || !target.AncestorPair() {
+		return false
+	}
+	p.tried[target] = entryAttempt{}
+	p.pruned.Add(1)
+	if p.logPruned {
+		fmt.Printf("[ENTRY_PRUNED] reason=ancestor input=%s\n", target)
+	}
+	return true
 }
 
 func (p *entryCorpus) count() int {
@@ -204,7 +221,7 @@ func (p *entryCorpus) legacyPairs(pairs map[string]*feedback.GortPairInfo) map[s
 		}
 		ids := unorderedPairIDs(pair.Gid1, pair.Gid2)
 		group := p.groups[ids.first][ids.second]
-		if group == nil || len(group.witnesses) == 0 {
+		if group == nil || len(group.witnesses) == 0 && !group.hasExact {
 			legacy[key] = pair
 		}
 	}
@@ -244,6 +261,12 @@ func (p *entryCorpus) get() *aftergo.EntryTarget {
 }
 
 func (p *entryCorpus) nextTarget(group *entryGroup) aftergo.EntryTarget {
+	if len(group.exact) > 0 {
+		target := group.exact[0]
+		group.exact[0] = aftergo.EntryTarget{}
+		group.exact = group.exact[1:]
+		return target
+	}
 	for group.next < len(group.witnesses) {
 		if p.canceled() {
 			return aftergo.EntryTarget{}
@@ -263,15 +286,7 @@ func (p *entryCorpus) nextTarget(group *entryGroup) aftergo.EntryTarget {
 		}
 		target := aftergo.NewEntryTarget(w.left[w.i], w.right[w.j])
 		w.j++
-		if _, seen := p.tried[target]; seen {
-			continue
-		}
-		if p.reduce && target.AncestorPair() {
-			p.tried[target] = entryAttempt{}
-			p.pruned.Add(1)
-			if p.logPruned {
-				fmt.Printf("[ENTRY_PRUNED] reason=ancestor input=%s\n", target)
-			}
+		if _, seen := p.tried[target]; seen || p.prune(target) {
 			continue
 		}
 		return target

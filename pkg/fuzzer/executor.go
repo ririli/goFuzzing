@@ -173,7 +173,8 @@ func (e *Executor) RunContext(parent context.Context, in Input) Output {
 		command.Env = append(command.Env, fmt.Sprintf("RECOVER_TIMEOUT=%v", in.recovertimeout))
 	}
 	// Entry matching uses Spawn paths even when lifecycle tracing is disabled.
-	if repeat != "" || entryInput != "" || spawnInput == "" && !in.pairInput.IsEmpty() {
+	if repeat != "" || entryInput != "" || in.spawnInput != nil && in.spawnInput.EntryPath != "" ||
+		spawnInput == "" && !in.pairInput.IsEmpty() {
 		command.Env = append(command.Env, "RECORD_STACK=1")
 		command.Env = append(command.Env, "SCHED_DEBUG=1")
 	} else if spawnTrace == "1" || spawnInput != "" {

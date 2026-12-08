@@ -48,6 +48,26 @@ func (p Path) Site() uint64 {
 	return id
 }
 
+func (p Path) Seq() int {
+	i := strings.LastIndexByte(string(p), ':')
+	if i < 0 {
+		return 0
+	}
+	seq, _ := strconv.Atoi(string(p[i+1:]))
+	return seq
+}
+
+// BranchTo returns the direct child on the path from p to its descendant.
+func (p Path) BranchTo(descendant Path) Path {
+	if !p.AncestorOf(descendant) {
+		return ""
+	}
+	if i := strings.IndexByte(string(descendant[len(p)+1:]), '/'); i >= 0 {
+		return descendant[:len(p)+1+i]
+	}
+	return descendant
+}
+
 func (p Path) Valid() bool {
 	parts := strings.SplitSeq(string(p), "/")
 	root := true

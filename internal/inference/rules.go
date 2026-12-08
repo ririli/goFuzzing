@@ -9,6 +9,7 @@ import (
 )
 
 const EnvDisabled = "GOPIE_DISABLE_INFERENCE"
+const GortRulesLine = "[GORT_PAIR_RULES] "
 
 type Rule uint8
 
@@ -31,6 +32,15 @@ var rules = [...]struct {
 	{"g-sibling-all", GSiblingAll},
 	{"f-caller", FCaller},
 	{"f-callee", FCallee},
+}
+
+func (r Rule) String() string {
+	for _, entry := range rules {
+		if r == entry.rule {
+			return entry.name
+		}
+	}
+	return "unknown"
 }
 
 // Disabled is a set of disabled rules. Its zero value leaves all rules enabled.

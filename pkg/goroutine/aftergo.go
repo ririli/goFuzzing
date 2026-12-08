@@ -18,6 +18,7 @@ type spawnRun struct {
 	trace   bool
 	target  aftergo.Target
 	bound   atomic.Int64
+	childID atomic.Int64
 	gate    *barrierGate
 	timeout time.Duration
 	entry   *entryControl
@@ -108,7 +109,7 @@ func (run *spawnRun) prepare(site uint64, instance int) Spawn {
 	parent := value.(*spawnParent)
 	parent.next++
 	launch := Spawn{run: run, parent: parent, site: site, seq: parent.next, path: parent.path.Child(site, parent.next)}
-	if run.gate != nil && parent.gid == run.target.Owner &&
+	if run.gate != nil && run.target.EntryPath == "" && parent.gid == run.target.Owner &&
 		(run.target.OwnerPath == "" || parent.path == run.target.OwnerPath) &&
 		site == run.target.ChildSite && launch.seq == run.target.ChildSeq {
 		launch.child = run.bound.CompareAndSwap(0, int64(instance))
@@ -122,7 +123,7 @@ func ChildSpawnEntry(launch Spawn) {
 		launch.run.enterChild(launch, getCurrentGoroutineID())
 	}
 	if launch.child {
-		launch.arrive(1)
+		launch.run.arrive(1, launch.parent.instance)
 	}
 }
 
@@ -144,6 +145,9 @@ func (run *spawnRun) enterChild(launch Spawn, instance int) {
 	if run.entry != nil {
 		run.entry.arrive(launch.path, instance, run.timeout)
 	}
+	if run.gate != nil && launch.path == run.target.EntryPath && run.childID.CompareAndSwap(0, int64(instance)) {
+		run.arrive(1, instance)
+	}
 }
 
 // AfterGo confirms creation in the parent's own sequence and then schedules it.
@@ -157,25 +161,36 @@ func AfterGo(launch Spawn) {
 		parent.sites = append(parent.sites, launch.site)
 		parent.mu.Unlock()
 	}
-	if launch.site == run.target.AfterSite && launch.seq == run.target.AfterSeq &&
-		run.bound.Load() == int64(parent.instance) {
-		launch.arrive(2)
+	if run.gate == nil || launch.site != run.target.AfterSite || launch.seq != run.target.AfterSeq {
+		return
+	}
+	if run.target.EntryPath != "" {
+		if parent.path == run.target.OwnerPath && run.bound.CompareAndSwap(0, int64(parent.instance)) {
+			run.arrive(2, parent.instance)
+		}
+	} else if run.bound.Load() == int64(parent.instance) {
+		run.arrive(2, parent.instance)
 	}
 }
 
-func (launch Spawn) arrive(side int32) {
-	var status string
-	switch launch.run.gate.arrive(side, launch.run.timeout) {
+func (run *spawnRun) arrive(side int32, instance int) {
+	event := aftergo.Event{Target: run.target}
+	switch run.gate.arrive(side, run.timeout) {
 	case gateCovered:
-		status = aftergo.Covered
+		event.Status = aftergo.Covered
+		event.Instance = int(run.bound.Load())
+		event.EntryInstance = int(run.childID.Load())
 	case gateTimeout:
-		status = aftergo.Timeout
+		event.Status = aftergo.Timeout
+		if run.target.EntryPath != "" && side == 1 {
+			event.EntryInstance = instance
+		} else {
+			event.Instance = instance
+		}
 	default:
 		return
 	}
-	aftergo.Write(os.Stdout, aftergo.EventLine, aftergo.Event{
-		Target: launch.run.target, Instance: launch.parent.instance, Status: status,
-	})
+	aftergo.Write(os.Stdout, aftergo.EventLine, event)
 }
 
 func printSpawnTraces() {

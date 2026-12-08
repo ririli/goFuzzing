@@ -27,6 +27,7 @@ type GoroutinePairInfo struct {
 	CallLoc2   CallLocationInfo // 第二个go语句的位置
 	Confidence float64          // 置信度（直接观测始终为1.0）
 	SourceType string           // 来源类型（始终为"observed"）
+	rules      inference.Rule
 }
 
 // String 返回字符串表示（格式与callstack包一致，便于fuzzer解析）
@@ -162,83 +163,34 @@ func (gt *GoroutineTracker) inferAdjacentPairs(observed []*GoroutinePairInfo, di
 	if !disabled.Has(inference.GChild) {
 		childViews = indexChildren(gt.childMap)
 	}
-	seen := make(map[string]bool)
+	seen := make(map[string]*GoroutinePairInfo)
 	var pairs []*GoroutinePairInfo
-
+	add := func(first, second uint64, confidence float64, rule inference.Rule) {
+		if first == second {
+			return
+		}
+		key := pairKeyAdj(first, second)
+		if existing := seen[key]; existing != nil {
+			existing.rules |= rule
+			return
+		}
+		pair := &GoroutinePairInfo{Gid1: first, Gid2: second, Confidence: confidence, SourceType: "inferred_adjacent", rules: rule}
+		seen[key] = pair
+		pairs = append(pairs, pair)
+	}
 	for _, pair := range observed {
-		// === 向下：查子节点 ===
-
-		// A 的子与 B
 		for _, entry := range childViews[pair.Gid1] {
-			child := entry.id
-			if child == pair.Gid2 {
-				continue // 排除 (B, B) 自配对
-			}
-			key := pairKeyAdj(pair.Gid2, child)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			pairs = append(pairs, &GoroutinePairInfo{
-				Gid1:       child,
-				Gid2:       pair.Gid2,
-				Confidence: 0.3,
-				SourceType: "inferred_adjacent",
-			})
+			add(entry.id, pair.Gid2, 0.3, inference.GChild)
 		}
-
-		// B 的子与 A
 		for _, entry := range childViews[pair.Gid2] {
-			child := entry.id
-			if child == pair.Gid1 {
-				continue
-			}
-			key := pairKeyAdj(pair.Gid1, child)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			pairs = append(pairs, &GoroutinePairInfo{
-				Gid1:       pair.Gid1,
-				Gid2:       child,
-				Confidence: 0.3,
-				SourceType: "inferred_adjacent",
-			})
+			add(pair.Gid1, entry.id, 0.3, inference.GChild)
 		}
-
 		if !disabled.Has(inference.GParent) {
-			// === 向上：查父节点 ===
-
-			// A 的父与 B
-			if parentA := gt.getParentGid(pair.Gid1); parentA != 0 {
-				if parentA != pair.Gid2 {
-					key := pairKeyAdj(parentA, pair.Gid2)
-					if !seen[key] {
-						seen[key] = true
-						pairs = append(pairs, &GoroutinePairInfo{
-							Gid1:       parentA,
-							Gid2:       pair.Gid2,
-							Confidence: 0.5,
-							SourceType: "inferred_adjacent",
-						})
-					}
-				}
+			if parent := gt.getParentGid(pair.Gid1); parent != 0 {
+				add(parent, pair.Gid2, 0.5, inference.GParent)
 			}
-
-			// B 的父与 A
-			if parentB := gt.getParentGid(pair.Gid2); parentB != 0 {
-				if parentB != pair.Gid1 {
-					key := pairKeyAdj(pair.Gid1, parentB)
-					if !seen[key] {
-						seen[key] = true
-						pairs = append(pairs, &GoroutinePairInfo{
-							Gid1:       pair.Gid1,
-							Gid2:       parentB,
-							Confidence: 0.5,
-							SourceType: "inferred_adjacent",
-						})
-					}
-				}
+			if parent := gt.getParentGid(pair.Gid2); parent != 0 {
+				add(pair.Gid1, parent, 0.5, inference.GParent)
 			}
 		}
 	}
@@ -390,40 +342,28 @@ func PrintGoroutinePairs() {
 
 	// 统一去重：按 (gid1,gid2) 合并，冲突时保留高置信度
 	merged := make(map[string]*GoroutinePairInfo)
-	for _, pair := range observedPairs {
-		if pair.Gid1 == 0 || pair.Gid2 == 0 {
-			continue
-		}
-		key := pairKeyAdj(pair.Gid1, pair.Gid2)
-		if existing, ok := merged[key]; !ok || pair.Confidence > existing.Confidence {
-			merged[key] = pair
-		}
-	}
-	for _, pair := range allSiblingPairs {
-		if pair.Gid1 == 0 || pair.Gid2 == 0 {
-			continue
-		}
-		key := pairKeyAdj(pair.Gid1, pair.Gid2)
-		if existing, ok := merged[key]; !ok || pair.Confidence > existing.Confidence {
-			merged[key] = pair
-		}
-	}
-	for _, pair := range adjacentPairs {
-		if pair.Gid1 == 0 || pair.Gid2 == 0 {
-			continue
-		}
-		key := pairKeyAdj(pair.Gid1, pair.Gid2)
-		if existing, ok := merged[key]; !ok || pair.Confidence > existing.Confidence {
-			merged[key] = pair
-		}
-	}
-	for _, pair := range siblingAdjacentPairs {
-		if pair.Gid1 == 0 || pair.Gid2 == 0 {
-			continue
-		}
-		key := pairKeyAdj(pair.Gid1, pair.Gid2)
-		if existing, ok := merged[key]; !ok || pair.Confidence > existing.Confidence {
-			merged[key] = pair
+	for _, source := range []struct {
+		pairs []*GoroutinePairInfo
+		rule  inference.Rule
+	}{
+		{observedPairs, 0}, {allSiblingPairs, inference.GSiblingAll}, {adjacentPairs, 0}, {siblingAdjacentPairs, inference.GSibling},
+	} {
+		for _, pair := range source.pairs {
+			if pair.Gid1 == 0 || pair.Gid2 == 0 {
+				continue
+			}
+			key := pairKeyAdj(pair.Gid1, pair.Gid2)
+			pair.rules |= source.rule
+			existing := merged[key]
+			switch {
+			case existing == nil:
+				merged[key] = pair
+			case pair.Confidence > existing.Confidence:
+				pair.rules |= existing.rules
+				merged[key] = pair
+			default:
+				existing.rules |= pair.rules
+			}
 		}
 	}
 
@@ -434,5 +374,8 @@ func PrintGoroutinePairs() {
 
 	for _, pair := range merged {
 		print(pair.String())
+		if pair.Confidence < 1.0 {
+			fmt.Fprintf(os.Stderr, "%s%d,%d,%d\n", inference.GortRulesLine, pair.Gid1, pair.Gid2, pair.rules)
+		}
 	}
 }

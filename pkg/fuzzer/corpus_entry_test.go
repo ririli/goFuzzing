@@ -22,10 +22,11 @@ func TestEntryCorpusPrunesOnlyAncestorInstances(t *testing.T) {
 	}
 	for _, reduce := range []bool{false, true} {
 		pool := newEntryCorpus(t.Context(), reduce)
-		pool.addTrace(edges)
+		tree := newInstanceTree(t.Context(), edges, nil)
+		pool.addTrace(tree)
 		pool.addGroup(unorderedPairIDs(10, 30), 0.5)
 		pool.addGroup(unorderedPairIDs(10, 99), 0.5)
-		if pool.addTrace(edges) {
+		if pool.addTrace(tree) {
 			t.Fatal("repeated trace added a second witness")
 		}
 		legacy := pool.legacyPairs(map[string]*feedback.GortPairInfo{
@@ -66,15 +67,15 @@ func TestEntryCorpusRequiresChainWithinOneExecution(t *testing.T) {
 	pool := newEntryCorpus(t.Context(), true)
 	pool.addGroup(unorderedPairIDs(10, 20), 0.5)
 	pool.addGroup(unorderedPairIDs(20, 40), 0.5)
-	pool.addTrace([]aftergo.EntryEdge{
+	pool.addTrace(newInstanceTree(t.Context(), []aftergo.EntryEdge{
 		{Parent: 1, Child: 2, Site: 10, Seq: 1, Path: a},
 		{Parent: 1, Child: 9, Site: 30, Seq: 3, Path: c},
-	})
-	pool.addTrace([]aftergo.EntryEdge{
+	}, nil))
+	pool.addTrace(newInstanceTree(t.Context(), []aftergo.EntryEdge{
 		{Parent: 3, Child: 4, Site: 20, Seq: 2, Path: b},
 		{Parent: 3, Child: 5, Site: 30, Seq: 3, Path: c},
 		{Parent: 9, Child: 10, Site: 40, Seq: 1, Path: c.Child(40, 1)},
-	})
+	}, nil))
 	if target := pool.get(); target != nil {
 		t.Fatalf("target %s assembled from different executions or an incomplete path", target)
 	}
