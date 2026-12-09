@@ -66,12 +66,16 @@ def build_report(paths, project, round_label):
     sessions, incomplete = [], []
     project_rows = defaultdict(lambda: defaultdict(lambda: dict.fromkeys(COUNTS, 0)))
     project_counts = defaultdict(lambda: dict.fromkeys(SESSION_COUNTS, 0))
+    identities = {}
     for path in paths:
         complete, missing = read_log(path)
         for row in missing:
             incomplete.append(dict(row, log=str(path)))
         for session in complete:
             mode = session["granularity"]
+            identity = session.get("pair_identity", "legacy")
+            if identities.setdefault(mode, identity) != identity:
+                raise ValueError(f"{mode}: cannot combine legacy and site-based pair counts ({path})")
             sessions.append(dict(session, log=str(path)))
             for field in SESSION_COUNTS:
                 project_counts[mode][field] += session[field]
@@ -81,7 +85,7 @@ def build_report(paths, project, round_label):
                     totals[field] += row[field]
     totals = {}
     for mode, rows in sorted(project_rows.items()):
-        totals[mode] = dict(project_counts[mode],
+        totals[mode] = dict(project_counts[mode], pair_identity=identities[mode],
                             rows=[report_row(rule, anchor, counts)
                                   for (rule, anchor), counts in sorted(rows.items())])
     return {"project": project, "round": round_label, "totals": totals, "sessions": sessions,
@@ -105,8 +109,11 @@ def main():
             parser.error(f"path does not exist: {source}")
     if not paths:
         parser.error("no logs found")
-    json.dump(build_report(sorted(paths), opts.project, opts.round_label), sys.stdout,
-              ensure_ascii=False, indent=2)
+    try:
+        report = build_report(sorted(paths), opts.project, opts.round_label)
+    except ValueError as error:
+        parser.error(str(error))
+    json.dump(report, sys.stdout, ensure_ascii=False, indent=2)
     print()
 
 

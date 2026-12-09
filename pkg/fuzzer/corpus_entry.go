@@ -15,7 +15,6 @@ import (
 type entryWitness struct {
 	left, right []aftergo.Path
 	i, j        int
-	at          uint64
 }
 
 type entryGroup struct {
@@ -105,7 +104,17 @@ func (p *entryCorpus) addWitness(group *entryGroup, sites map[uint64][]aftergo.P
 	if !group.addWitness(sites) {
 		return false
 	}
-	group.witnesses[len(group.witnesses)-1].at = p.coverage.tick()
+	if p.coverage != nil && group.ids.first == group.ids.second {
+		paths := sites[group.ids.first]
+		// Sorted same-site paths admit a pair unless they form one ancestor
+		// chain with direct-lineage reduction enabled.
+		for i := 1; i < len(paths); i++ {
+			if !p.reduce || !paths[i-1].AncestorOf(paths[i]) {
+				p.coverage.generateSite(group.ids, pairOrigin{anchor: anchorStructure})
+				break
+			}
+		}
+	}
 	if len(group.witnesses) == 1 && !group.hasExact {
 		p.seenGroups.Add(1)
 	}
@@ -175,7 +184,7 @@ func (p *entryCorpus) addTarget(target aftergo.EntryTarget, confidence float64, 
 		}
 		return
 	}
-	p.coverage.generateEntry(target, rule)
+	p.coverage.generateSite(entryPairIDs(target), pairOrigin{rule, anchorRendezvous})
 	if seen {
 		return
 	}

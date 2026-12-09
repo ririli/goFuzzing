@@ -463,7 +463,9 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	}
 	wid := atomic.AddUint32(&workerID, 1)
 	if coverage != nil {
-		coverageSession = pairCoverageSession{Session: wid, Bin: cfg.Bin, Test: cfg.Fn, Mode: adapter.Mode}
+		coverageSession = pairCoverageSession{
+			Session: wid, Bin: cfg.Bin, Test: cfg.Fn, Mode: adapter.Mode, PairIdentity: "site",
+		}
 		logPairCoverage("[PAIR_COVERAGE_BEGIN]", coverageSession)
 	}
 	ch := make(chan RunContext)
@@ -476,7 +478,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		}
 		counts.logSummary(wid, cfg.Fn)
 		if coverage != nil {
-			logPairCoverage("[PAIR_COVERAGE]", coverage.summarize(coverageSession, entry))
+			logPairCoverage("[PAIR_COVERAGE]", coverage.summarize(coverageSession))
 		}
 		if cfg.GroupMembers != "" {
 			totalAttempts := attempts.Load()

@@ -30,7 +30,7 @@ func TestPairCoverageMatchesDispatchAndPreservesAllOrigins(t *testing.T) {
 	coverage.recordRun(&startError, nil)
 	coverage.generateSite(unorderedPairIDs(30, 40), pairOrigin{inference.GChild, anchorRendezvous})
 
-	summary := coverage.summarize(pairCoverageSession{Mode: ModeGoroutine}, nil)
+	summary := coverage.summarize(pairCoverageSession{Mode: ModeGoroutine})
 	if summary.PreExecOverlaps != 1 {
 		t.Fatalf("pre-execution overlaps = %d", summary.PreExecOverlaps)
 	}
@@ -41,38 +41,69 @@ func TestPairCoverageMatchesDispatchAndPreservesAllOrigins(t *testing.T) {
 	checkPairCounts(t, summary, "g-child", "all", pairCoverageCounts{Generated: 1, Dispatched: 1, Unknown: 1})
 }
 
-func TestPairCoverageCountsUnscheduledInstanceSelectorsAndPruning(t *testing.T) {
+func TestPairCoverageDeduplicatesStaticAndInstanceTargets(t *testing.T) {
 	coverage := newPairCoverage()
 	entry := newEntryCorpus(t.Context(), true)
 	entry.coverage = coverage
 	root := aftergo.RootPath("Test")
 	a := root.Child(10, 1)
-	y := a.Child(20, 1)
+	y := root.Child(20, 1)
 	z := root.Child(20, 2)
 	ids := unorderedPairIDs(10, 20)
 	coverage.generateSite(ids, pairOrigin{inference.GChild, anchorPreExec})
 	entry.addGroup(ids, 0.5)
 	tree := newInstanceTree(t.Context(), []aftergo.EntryEdge{
 		{Parent: 1, Child: 2, Site: 10, Seq: 1, Path: a},
-		{Parent: 2, Child: 3, Site: 20, Seq: 1, Path: y},
+		{Parent: 1, Child: 3, Site: 20, Seq: 1, Path: y},
 		{Parent: 1, Child: 4, Site: 20, Seq: 2, Path: z},
 	}, nil)
 	entry.addTrace(tree)
 	target := aftergo.NewEntryTarget(a, z)
 	entry.addTarget(target, 0.5, inference.GSibling)
-	noWitness := aftergo.NewEntryTarget(a, root.Child(20, 3))
-	entry.addTarget(noWitness, 0.5, inference.GSibling)
+	otherTarget := aftergo.NewEntryTarget(a, y)
+	entry.addTarget(otherTarget, 0.5, inference.GSibling)
+	entry.addTarget(aftergo.NewEntryTarget(a, root.Child(20, 3)), 0.5, inference.GSibling)
+	pair := &feedback.GortPairInfo{Gid1: 20, Gid2: 10}
+	staticRun := RunContext{In: Input{pairInput: &PairInput{Pairs: []feedback.ConcurrencyPair{pair}}}, Out: Output{started: true}}
+	coverage.recordRun(&staticRun, nil)
+	otherRun := RunContext{In: Input{entryInput: &otherTarget}, Out: Output{started: true}}
+	coverage.recordRun(&otherRun, nil)
 	run := RunContext{
 		In: Input{entryInput: &target}, Out: Output{started: true},
 		entryResult: aftergo.EntryEvent{Target: target, Status: aftergo.Covered, LeftInstance: 2, RightInstance: 4},
 	}
 	coverage.recordRun(&run, nil)
+	coverage.recordRun(&run, nil)
 	entry.addTarget(target, 0.5, inference.GParent)
-	summary := coverage.summarize(pairCoverageSession{Mode: ModeGoroutine}, entry)
+	summary := coverage.summarize(pairCoverageSession{Mode: ModeGoroutine})
+	// (10,20) counts once across scheduling paths. (20,20) is a structural
+	// candidate from the two 20 instances and has never been dispatched.
 	checkPairCounts(t, summary, "all", "all", pairCoverageCounts{Generated: 2, Dispatched: 1, Hit: 1})
 	checkPairCounts(t, summary, "g-child", "all", pairCoverageCounts{Generated: 1, Dispatched: 1, Hit: 1})
-	checkPairCounts(t, summary, "g-sibling", "rendezvous", pairCoverageCounts{Generated: 2, Dispatched: 1, Hit: 1})
+	checkPairCounts(t, summary, "g-sibling", "rendezvous", pairCoverageCounts{Generated: 1, Dispatched: 1, Hit: 1})
 	checkPairCounts(t, summary, "g-parent", "all", pairCoverageCounts{})
+}
+
+func TestPairCoverageExcludesPreExecObservedTargetEvenIfDispatched(t *testing.T) {
+	coverage := newPairCoverage()
+	entry := newEntryCorpus(t.Context(), true)
+	entry.coverage = coverage
+	root := aftergo.RootPath("Test")
+	target := aftergo.NewEntryTarget(root.Child(10, 1), root.Child(20, 2))
+	entry.addTarget(target, 0.5, inference.GSibling)
+	observed := &feedback.GortPairInfo{Gid1: 20, Gid2: 10, IsObserved: true}
+	coverage.collect(t.Context(), []feedback.ConcurrencyPair{observed}, ModeGoroutine, "", true)
+	run := RunContext{
+		In: Input{entryInput: &target}, Out: Output{started: true},
+		entryResult: aftergo.EntryEvent{Target: target, Status: aftergo.Covered, LeftInstance: 2, RightInstance: 3},
+	}
+	coverage.recordRun(&run, nil)
+	summary := coverage.summarize(pairCoverageSession{Mode: ModeGoroutine})
+	if summary.PreExecOverlaps != 1 || summary.UnattributedDispatched != 0 {
+		t.Fatalf("unexpected observation and dispatch counts: %+v", summary)
+	}
+	checkPairCounts(t, summary, "all", "all", pairCoverageCounts{})
+	checkPairCounts(t, summary, "g-sibling", "all", pairCoverageCounts{})
 }
 
 func TestPairCoverageTracksFunctionCallerAndCallee(t *testing.T) {
@@ -85,45 +116,29 @@ func TestPairCoverageTracksFunctionCallerAndCallee(t *testing.T) {
 	corpus.coverage = coverage
 	corpus.AddFuncEdges([]*feedback.FuncEdge{{Caller: 4, Callee: 5, Count: 1}})
 	corpus.AddPair([]*feedback.SuspiciousPairInfo{observed})
-	summary := coverage.summarize(pairCoverageSession{Mode: ModeFunction}, nil)
+	summary := coverage.summarize(pairCoverageSession{Mode: ModeFunction})
 	checkPairCounts(t, summary, "f-caller", "preexec_overlap", pairCoverageCounts{Generated: 1})
 	checkPairCounts(t, summary, "f-callee", "preexec_overlap", pairCoverageCounts{Generated: 1})
 	checkPairCounts(t, summary, "all", "all", pairCoverageCounts{Generated: 2})
 }
 
-func TestPairCoverageCountsUnionOfWitnesses(t *testing.T) {
+func TestPairCoverageDoesNotExpandInstanceWitnessesIntoGeneratedSitePairs(t *testing.T) {
 	root := aftergo.RootPath("Test")
-	a, b, c := root.Child(10, 1), root.Child(10, 2), root.Child(10, 3)
-	y, z, w := a.Child(20, 1), root.Child(20, 4), c.Child(20, 1)
-	group := &entryGroup{
-		ids: unorderedPairIDs(10, 20),
-		witnesses: []entryWitness{
-			{left: []aftergo.Path{a, b}, right: []aftergo.Path{y, z}},
-			{left: []aftergo.Path{b, c}, right: []aftergo.Path{z, w}},
-		},
-	}
-	left, right, count := witnessedSelectors(group, true)
-	if count != 5 || firstCommonWitness(left[b], right[z]) != 0 || firstCommonWitness(left[a], right[w]) != -1 {
-		t.Fatalf("witness union: count=%d left=%v right=%v", count, left, right)
-	}
-	group.ids = unorderedPairIDs(10, 10)
-	group.witnesses = []entryWitness{
-		{left: []aftergo.Path{a, b, a.Child(10, 1)}},
-		{left: []aftergo.Path{a, b, c}},
-	}
-	if _, _, count := witnessedSelectors(group, true); count != 4 {
-		t.Fatalf("unordered same-site union with pruning = %d, want 4", count)
-	}
-
+	coverage := newPairCoverage()
+	entry := newEntryCorpus(t.Context(), true)
+	entry.coverage = coverage
+	ids := unorderedPairIDs(10, 10)
+	group := entry.group(ids, 0.5)
+	a := root.Child(10, 1)
+	entry.addWitness(group, map[uint64][]aftergo.Path{10: {a, a.Child(10, 1)}})
+	checkPairCounts(t, coverage.summarize(pairCoverageSession{Mode: ModeGoroutine}), "all", "all", pairCoverageCounts{})
 	const instances = 40_000
 	paths := make([]aftergo.Path, instances)
 	for i := range paths {
 		paths[i] = root.Child(10, i+1)
 	}
-	group.witnesses = []entryWitness{{left: paths}}
-	if _, _, count := witnessedSelectors(group, true); count != instances*(instances-1)/2 {
-		t.Fatalf("large lazy group size = %d", count)
-	}
+	entry.addWitness(group, map[uint64][]aftergo.Path{10: paths})
+	checkPairCounts(t, coverage.summarize(pairCoverageSession{Mode: ModeGoroutine}), "all", "all", pairCoverageCounts{Generated: 1})
 }
 
 func checkPairCounts(t *testing.T, summary pairCoverageSummary, rule, anchor string, want pairCoverageCounts) {

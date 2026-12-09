@@ -2,14 +2,12 @@ package fuzzer
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"toolkit/internal/aftergo"
 	"toolkit/internal/inference"
@@ -35,54 +33,35 @@ type pairOrigin struct {
 	anchor anchorEvidence
 }
 
-type generatedBy struct {
-	pairOrigin
-	at uint64
-}
-
 type targetCoverage struct {
-	origins    []generatedBy
-	hit        uint64
+	origins    []pairOrigin
+	hit        bool
 	dispatched bool
 	feedback   bool
 }
 
-func (t *targetCoverage) generate(origin pairOrigin, at uint64) {
-	if t.hit != 0 && t.hit <= at {
+func (t *targetCoverage) generate(origin pairOrigin) {
+	if t.hit || slices.Contains(t.origins, origin) {
 		return
 	}
-	for _, existing := range t.origins {
-		if existing.pairOrigin == origin {
-			return
-		}
-	}
-	t.origins = append(t.origins, generatedBy{origin, at})
+	t.origins = append(t.origins, origin)
 }
 
 type siteCoverage struct {
 	targetCoverage
 	overlaps uint8
 	first    anchorEvidence
-	exact    map[aftergo.EntryTarget]*targetCoverage
 }
 
-// Pair statistics belong to one monitor session. The clock orders generation
-// and matched feedback, including feedback from workers finishing at shutdown.
+// Pair statistics belong to one monitor session and share the same unordered
+// site key across static dispatches and instance entry selectors.
 type pairCoverage struct {
 	mu    sync.Mutex
-	clock atomic.Uint64
 	sites map[pairIDs]*siteCoverage
 }
 
 func newPairCoverage() *pairCoverage {
 	return &pairCoverage{sites: make(map[pairIDs]*siteCoverage)}
-}
-
-func (p *pairCoverage) tick() uint64 {
-	if p == nil {
-		return 0
-	}
-	return p.clock.Add(1)
 }
 
 func (p *pairCoverage) site(ids pairIDs) *siteCoverage {
@@ -92,18 +71,6 @@ func (p *pairCoverage) site(ids pairIDs) *siteCoverage {
 		p.sites[ids] = site
 	}
 	return site
-}
-
-func (s *siteCoverage) instance(target aftergo.EntryTarget) *targetCoverage {
-	if s.exact == nil {
-		s.exact = make(map[aftergo.EntryTarget]*targetCoverage)
-	}
-	item := s.exact[target]
-	if item == nil {
-		item = &targetCoverage{}
-		s.exact[target] = item
-	}
-	return item
 }
 
 func entryPairIDs(target aftergo.EntryTarget) pairIDs {
@@ -118,17 +85,8 @@ func (p *pairCoverage) generateSite(ids pairIDs, origin pairOrigin) {
 	defer p.mu.Unlock()
 	site := p.site(ids)
 	if site.overlaps == 0 {
-		site.generate(origin, p.tick())
+		site.generate(origin)
 	}
-}
-
-func (p *pairCoverage) generateEntry(target aftergo.EntryTarget, rule inference.Rule) {
-	if p == nil {
-		return
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.site(entryPairIDs(target)).instance(target).generate(pairOrigin{rule, anchorRendezvous}, p.tick())
 }
 
 func (p *pairCoverage) anchor(ids pairIDs, source string) anchorEvidence {
@@ -141,7 +99,7 @@ func (p *pairCoverage) anchor(ids pairIDs, source string) anchorEvidence {
 	if site == nil {
 		return anchorUnknown
 	}
-	if source == "fuzz_verified" && site.hit != 0 {
+	if source == "fuzz_verified" && site.hit {
 		return anchorRendezvous
 	}
 	if source == "observed" {
@@ -214,17 +172,16 @@ func (p *pairCoverage) collect(ctx context.Context, pairs []feedback.Concurrency
 		}
 		ids := unorderedPairIDs(pair.ID1(), pair.ID2())
 		site := p.site(ids)
-		if site.overlaps != 0 || site.hit != 0 {
+		if site.overlaps != 0 || site.hit {
 			continue
 		}
-		at := p.tick()
 		if mode == ModeFunction && pair.GetSource() == "inferred_adjacent" {
-			site.generate(pairOrigin{inference.FCaller, anchor}, at)
+			site.generate(pairOrigin{inference.FCaller, anchor})
 			continue
 		}
 		mask := gortOrigins[ids]
 		if mask == 0 {
-			site.generate(pairOrigin{}, at)
+			site.generate(pairOrigin{})
 			continue
 		}
 		for _, rule := range gortCoverageRules {
@@ -235,7 +192,7 @@ func (p *pairCoverage) collect(ctx context.Context, pairs []feedback.Concurrency
 			if rule == inference.GSiblingAll {
 				evidence = anchorStructure
 			}
-			site.generate(pairOrigin{rule, evidence}, at)
+			site.generate(pairOrigin{rule, evidence})
 		}
 	}
 }
@@ -247,8 +204,7 @@ func (p *pairCoverage) recordRun(run *RunContext, signals []*feedback.CoverageSi
 	if target := run.In.entryInput; target != nil {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		item := p.site(entryPairIDs(*target)).instance(*target)
-		p.record(item, run.entryResult.Status)
+		p.site(entryPairIDs(*target)).record(run.entryResult.Status)
 		return
 	}
 	if run.In.spawnInput != nil || run.In.pairInput.IsEmpty() {
@@ -267,17 +223,17 @@ func (p *pairCoverage) recordRun(run *RunContext, signals []*feedback.CoverageSi
 	defer p.mu.Unlock()
 	for _, pair := range run.In.pairInput.Pairs {
 		ids := unorderedPairIDs(pair.ID1(), pair.ID2())
-		p.record(&p.site(ids).targetCoverage, matched[ids])
+		p.site(ids).record(matched[ids])
 	}
 }
 
-func (p *pairCoverage) record(item *targetCoverage, status string) {
+func (item *targetCoverage) record(status string) {
 	item.dispatched = true
 	if status == aftergo.Covered || status == aftergo.Timeout {
 		item.feedback = true
 	}
-	if status == aftergo.Covered && item.hit == 0 {
-		item.hit = p.tick()
+	if status == aftergo.Covered {
+		item.hit = true
 	}
 }
 
@@ -288,16 +244,16 @@ type pairCoverageCounts struct {
 	Unknown    uint64 `json:"unknown_feedback"`
 }
 
-func (c *pairCoverageCounts) add(item targetCoverage, count uint64) {
-	c.Generated += count
+func (c *pairCoverageCounts) add(item targetCoverage) {
+	c.Generated++
 	if item.dispatched {
-		c.Dispatched += count
+		c.Dispatched++
 		if !item.feedback {
-			c.Unknown += count
+			c.Unknown++
 		}
 	}
-	if item.hit != 0 {
-		c.Hit += count
+	if item.hit {
+		c.Hit++
 	}
 }
 
@@ -311,10 +267,11 @@ type pairCoverageRow struct {
 }
 
 type pairCoverageSession struct {
-	Session uint32          `json:"session"`
-	Bin     string          `json:"binary"`
-	Test    string          `json:"test"`
-	Mode    GranularityMode `json:"granularity"`
+	Session      uint32          `json:"session"`
+	Bin          string          `json:"binary"`
+	Test         string          `json:"test"`
+	Mode         GranularityMode `json:"granularity"`
+	PairIdentity string          `json:"pair_identity"`
 }
 
 type pairCoverageSummary struct {
@@ -329,130 +286,34 @@ type coverageBucket struct {
 	rule, anchor string
 }
 
-func updateCounts(rows map[coverageBucket]pairCoverageCounts, bucket coverageBucket, item targetCoverage, count uint64) {
+func updateCounts(rows map[coverageBucket]pairCoverageCounts, bucket coverageBucket, item targetCoverage) {
 	counts := rows[bucket]
-	counts.add(item, count)
+	counts.add(item)
 	rows[bucket] = counts
 }
 
-func (summary *pairCoverageSummary) addTargets(rows map[coverageBucket]pairCoverageCounts, item targetCoverage, count uint64) {
-	if count == 0 {
-		return
-	}
+func (summary *pairCoverageSummary) addPair(rows map[coverageBucket]pairCoverageCounts, item targetCoverage) {
 	if len(item.origins) == 0 {
 		if item.dispatched {
-			summary.UnattributedDispatched += count
+			summary.UnattributedDispatched++
 		}
 		return
 	}
-	updateCounts(rows, coverageBucket{"all", "all"}, item, count)
+	updateCounts(rows, coverageBucket{"all", "all"}, item)
 	var counted inference.Rule
 	countedUnknown := false
 	for _, origin := range item.origins {
 		rule := origin.rule.String()
-		updateCounts(rows, coverageBucket{rule, origin.anchor.String()}, item, count)
+		updateCounts(rows, coverageBucket{rule, origin.anchor.String()}, item)
 		if origin.rule == 0 && !countedUnknown || origin.rule != 0 && counted&origin.rule == 0 {
-			updateCounts(rows, coverageBucket{rule, "all"}, item, count)
+			updateCounts(rows, coverageBucket{rule, "all"}, item)
 			counted |= origin.rule
 			countedUnknown = countedUnknown || origin.rule == 0
 		}
 	}
 }
 
-type witnessMembership map[aftergo.Path][]int
-
-func firstCommonWitness(left, right []int) int {
-	i, j := 0, 0
-	for i < len(left) && j < len(right) {
-		switch {
-		case left[i] == right[j]:
-			return left[i]
-		case left[i] < right[j]:
-			i++
-		default:
-			j++
-		}
-	}
-	return -1
-}
-
-type witnessBucket struct {
-	indices []int
-	count   uint64
-}
-
-func (paths witnessMembership) buckets() map[string]witnessBucket {
-	groups := make(map[string]witnessBucket)
-	var buffer []byte
-	for _, indices := range paths {
-		buffer = buffer[:0]
-		for _, index := range indices {
-			buffer = binary.AppendUvarint(buffer, uint64(index))
-		}
-		key := string(buffer)
-		bucket := groups[key]
-		bucket.indices = indices
-		bucket.count++
-		groups[key] = bucket
-	}
-	return groups
-}
-
-func witnessedAncestors(descendants, possibleAncestors witnessMembership) uint64 {
-	var count uint64
-	for path, indices := range descendants {
-		for parent := path.Parent(); parent != ""; parent = parent.Parent() {
-			if firstCommonWitness(indices, possibleAncestors[parent]) >= 0 {
-				count++
-			}
-		}
-	}
-	return count
-}
-
-// Count the union of the lazy witness products without allocating one record
-// per pair. Paths with the same witness membership have the same partners.
-func witnessedSelectors(group *entryGroup, reduce bool) (witnessMembership, witnessMembership, uint64) {
-	left, right := make(witnessMembership), make(witnessMembership)
-	sameSite := group.ids.first == group.ids.second
-	for index, witness := range group.witnesses {
-		for _, path := range witness.left {
-			left[path] = append(left[path], index)
-		}
-		if !sameSite {
-			for _, path := range witness.right {
-				right[path] = append(right[path], index)
-			}
-		}
-	}
-	leftGroups := left.buckets()
-	rightGroups := leftGroups
-	if sameSite {
-		right = left
-	} else {
-		rightGroups = right.buckets()
-	}
-	var count uint64
-	for _, a := range leftGroups {
-		for _, b := range rightGroups {
-			if firstCommonWitness(a.indices, b.indices) >= 0 {
-				count += a.count * b.count
-			}
-		}
-	}
-	if sameSite {
-		count = (count - uint64(len(left))) / 2
-	}
-	if reduce {
-		count -= witnessedAncestors(left, right)
-		if !sameSite {
-			count -= witnessedAncestors(right, left)
-		}
-	}
-	return left, right, count
-}
-
-func (p *pairCoverage) summarize(session pairCoverageSession, entry *entryCorpus) pairCoverageSummary {
+func (p *pairCoverage) summarize(session pairCoverageSession) pairCoverageSummary {
 	summary := pairCoverageSummary{pairCoverageSession: session}
 	rows := map[coverageBucket]pairCoverageCounts{{"all", "all"}: {}}
 	rules := gortCoverageRules[:]
@@ -462,42 +323,17 @@ func (p *pairCoverage) summarize(session pairCoverageSession, entry *entryCorpus
 	for _, rule := range rules {
 		rows[coverageBucket{rule.String(), "all"}] = pairCoverageCounts{}
 	}
-	for ids, site := range p.sites {
-		if site.overlaps&(1<<anchorPreExec) != 0 {
+	for _, site := range p.sites {
+		preExecObserved := site.overlaps&(1<<anchorPreExec) != 0
+		if preExecObserved {
 			summary.PreExecOverlaps++
 		}
 		if site.overlaps&(1<<anchorObserved) != 0 {
 			summary.SearchOverlaps++
 		}
-		var group *entryGroup
-		if entry != nil {
-			group = entry.groups[ids.first][ids.second]
+		if !preExecObserved {
+			summary.addPair(rows, site.targetCoverage)
 		}
-		hasWitnesses := group != nil && len(group.witnesses) > 0
-		if !hasWitnesses || site.dispatched {
-			summary.addTargets(rows, site.targetCoverage, 1)
-		}
-		var leftPaths, rightPaths witnessMembership
-		var remaining uint64
-		if hasWitnesses && len(site.origins) != 0 {
-			leftPaths, rightPaths, remaining = witnessedSelectors(group, entry.reduce)
-		}
-		for target, recorded := range site.exact {
-			item := *recorded
-			left, right := target.Left, target.Right
-			if left.Site() != ids.first {
-				left, right = right, left
-			}
-			if index := firstCommonWitness(leftPaths[left], rightPaths[right]); index >= 0 && (!entry.reduce || !target.AncestorPair()) {
-				remaining--
-				item.origins = slices.Clone(item.origins)
-				for _, origin := range site.origins {
-					item.generate(origin.pairOrigin, max(origin.at, group.witnesses[index].at))
-				}
-			}
-			summary.addTargets(rows, item, 1)
-		}
-		summary.addTargets(rows, targetCoverage{origins: site.origins}, remaining)
 	}
 	for bucket, counts := range rows {
 		summary.Rows = append(summary.Rows, pairCoverageRow{
