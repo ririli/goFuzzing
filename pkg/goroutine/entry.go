@@ -15,37 +15,40 @@ type entryControl struct {
 	right  atomic.Int64
 }
 
-func (c *entryControl) arrive(path aftergo.Path, instance int, timeout time.Duration) {
+func (c *entryControl) begin(path aftergo.Path, instance int, timeout time.Duration) func() {
 	var side int32
 	switch path {
 	case c.target.Left:
 		if !c.left.CompareAndSwap(0, int64(instance)) {
-			return
+			return nil
 		}
 		side = 1
 	case c.target.Right:
 		if !c.right.CompareAndSwap(0, int64(instance)) {
-			return
+			return nil
 		}
 		side = 2
 	default:
-		return
+		return nil
 	}
-	event := aftergo.EntryEvent{Target: c.target}
-	switch c.gate.arrive(side, timeout) {
-	case gateCovered:
-		event.Status = aftergo.Covered
-		event.LeftInstance = int(c.left.Load())
-		event.RightInstance = int(c.right.Load())
-	case gateTimeout:
-		event.Status = aftergo.Timeout
-		if side == 1 {
-			event.LeftInstance = instance
-		} else {
-			event.RightInstance = instance
+	arrival := c.gate.begin(side, timeout)
+	return func() {
+		event := aftergo.EntryEvent{Target: c.target}
+		switch arrival.wait() {
+		case gateCovered:
+			event.Status = aftergo.Covered
+			event.LeftInstance = int(c.left.Load())
+			event.RightInstance = int(c.right.Load())
+		case gateTimeout:
+			event.Status = aftergo.Timeout
+			if side == 1 {
+				event.LeftInstance = instance
+			} else {
+				event.RightInstance = instance
+			}
+		default:
+			return
 		}
-	default:
-		return
+		aftergo.Write(os.Stdout, aftergo.EntryEventLine, event)
 	}
-	aftergo.Write(os.Stdout, aftergo.EntryEventLine, event)
 }

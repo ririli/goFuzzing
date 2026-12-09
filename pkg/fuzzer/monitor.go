@@ -2,6 +2,7 @@ package fuzzer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	_ "net/http/pprof"
 	"strings"
@@ -47,8 +48,8 @@ type RunContext struct {
 	groupStatus  string
 	groupDetails string
 	replay       bug.ReplayProgress
-	spawnResult  aftergo.Event
-	entryResult  aftergo.EntryEvent
+	spawnResults []aftergo.Event
+	entryResults []aftergo.EntryEvent
 	preExec      bool
 	signalsRead  bool
 	pairSignals  []*feedback.CoverageSignal
@@ -81,7 +82,7 @@ func analyzeRun(ctx RunContext, executionID uint64, bugs, shared *bug.Set, bin, 
 func inputDescription(in Input) string {
 	parts := make([]string, 0, 2)
 	if in.pairInput != nil {
-		if value := in.pairInput.ToString(); value != "" {
+		if value := in.pairInput.description(); value != "" {
 			parts = append(parts, "pair="+value)
 		}
 	}
@@ -89,12 +90,6 @@ func inputDescription(in Input) string {
 		if value := in.tryOpPair.ToString(); value != "" {
 			parts = append(parts, "op="+value)
 		}
-	}
-	if in.spawnInput != nil {
-		parts = append(parts, "spawn="+in.spawnInput.String())
-	}
-	if in.entryInput != nil {
-		parts = append(parts, "entry="+in.entryInput.String())
 	}
 	if len(parts) == 0 {
 		return "empty chain"
@@ -129,7 +124,7 @@ func analyzeRunContext(session context.Context, ctx RunContext, executionID uint
 	hasInput := false
 	if ctx.In.pairInput != nil && !ctx.In.pairInput.IsEmpty() {
 		evidence.Mode = "validate"
-		evidence.PairInput = ctx.In.pairInput.ToString()
+		evidence.PairInput = ctx.In.pairInput.description()
 		hasInput = true
 	} else if ctx.In.gortPair != nil && len(ctx.In.gortPair.TryPair) > 0 {
 		evidence.Mode = "validate"
@@ -146,26 +141,20 @@ func analyzeRunContext(session context.Context, ctx RunContext, executionID uint
 	if ctx.In.tryOpPair != nil {
 		evidence.OpInput = ctx.In.tryOpPair.ToString()
 	}
-	if ctx.In.spawnInput != nil {
-		evidence.Mode = "validate"
-		evidence.SpawnInput = ctx.In.spawnInput.String()
-		event := ctx.spawnResult
-		if event.Status == "" {
-			event = classifySpawn(session, &ctx, ctx.executionOutcome(fn))
+	for _, event := range ctx.spawnResults {
+		if evidence.SpawnInput == "" || evidence.SpawnStatus != aftergo.Covered && event.Status == aftergo.Covered {
+			evidence.SpawnInput = event.Target.String()
+			evidence.SpawnStatus = event.Status
+			evidence.SpawnInstance = event.Instance
 		}
-		evidence.SpawnStatus = event.Status
-		evidence.SpawnInstance = event.Instance
-		evidence.Associated = evidence.SpawnStatus == aftergo.Covered
+		evidence.Associated = evidence.Associated || event.Status == aftergo.Covered
 	}
-	if ctx.In.entryInput != nil {
-		evidence.Mode = "validate"
-		evidence.EntryInput = ctx.In.entryInput.String()
-		event := ctx.entryResult
-		if event.Status == "" {
-			event = classifyEntry(session, &ctx, ctx.executionOutcome(fn))
+	for _, event := range ctx.entryResults {
+		if evidence.EntryInput == "" || evidence.EntryStatus != aftergo.Covered && event.Status == aftergo.Covered {
+			evidence.EntryInput = event.Target.String()
+			evidence.EntryStatus = event.Status
 		}
-		evidence.EntryStatus = event.Status
-		evidence.Associated = event.Status == aftergo.Covered
+		evidence.Associated = evidence.Associated || event.Status == aftergo.Covered
 	}
 	if ctx.Out.Err != nil {
 		evidence.ExitError = ctx.Out.Err.Error()
@@ -191,50 +180,60 @@ func analyzeRunContext(session context.Context, ctx RunContext, executionID uint
 	return result
 }
 
-func classifySpawn(session context.Context, run *RunContext, outcome executionOutcome) aftergo.Event {
-	result := aftergo.Event{Target: *run.In.spawnInput}
-	aftergo.ReadLines(session, run.Out.O, aftergo.EventLine, func(event aftergo.Event) {
-		if result.Status != "" || event.Target != result.Target {
-			return
-		}
-		owner, entry := event.Instance, event.EntryInstance
-		if event.Target.EntryPath == "" {
-			if owner > 0 && (event.Status == aftergo.Covered || event.Status == aftergo.Timeout) {
-				result = event
-			}
-		} else if (event.Status == aftergo.Covered && owner > 0 && entry > 0 && owner != entry) ||
-			(event.Status == aftergo.Timeout && (owner > 0 && entry == 0 || owner == 0 && entry > 0)) {
-			result = event
-		}
-	})
-	if result.Status == "" {
-		result.Status = aftergo.Interrupted
-		if outcome == executionCompleted || outcome == executionSkipped {
-			result.Status = aftergo.Unmatched
-		}
+// Instance feedback is keyed by the complete dispatched selector. A process
+// timeout without a hook result does not count as a rendezvous timeout.
+func (run *RunContext) readInstanceResults(outcome executionOutcome) {
+	input := run.In.pairInput
+	if input == nil || input.Batch.Empty() {
+		return
 	}
-	return result
-}
+	missing := aftergo.Interrupted
+	if outcome == executionCompleted || outcome == executionSkipped {
+		missing = aftergo.Unmatched
+	}
 
-func classifyEntry(session context.Context, run *RunContext, outcome executionOutcome) aftergo.EntryEvent {
-	result := aftergo.EntryEvent{Target: *run.In.entryInput}
-	aftergo.ReadLines(session, run.Out.O, aftergo.EntryEventLine, func(event aftergo.EntryEvent) {
-		if result.Status != "" || event.Target != result.Target {
-			return
+	if len(input.Spawns) > 0 {
+		results := make(map[aftergo.Target]int, len(input.Spawns))
+		for _, target := range input.Spawns {
+			results[target] = len(run.spawnResults)
+			run.spawnResults = append(run.spawnResults, aftergo.Event{Target: target, Status: missing})
 		}
-		left, right := event.LeftInstance, event.RightInstance
-		if (event.Status == aftergo.Covered && left > 0 && right > 0 && left != right) ||
-			(event.Status == aftergo.Timeout && (left > 0 && right == 0 || left == 0 && right > 0)) {
-			result = event
-		}
-	})
-	if result.Status == "" {
-		result.Status = aftergo.Interrupted
-		if outcome == executionCompleted || outcome == executionSkipped {
-			result.Status = aftergo.Unmatched
-		}
+		aftergo.ReadLines(context.Background(), run.Out.O, aftergo.EventLine, func(event aftergo.Event) {
+			index, sent := results[event.Target]
+			if !sent {
+				return
+			}
+			owner, entry := event.Instance, event.EntryInstance
+			valid := event.Status == aftergo.Covered && owner > 0 && entry > 0 && owner != entry ||
+				event.Status == aftergo.Timeout && (owner > 0 && entry == 0 || owner == 0 && entry > 0)
+			if event.Target.EntryPath == "" {
+				valid = owner > 0 && (event.Status == aftergo.Covered || event.Status == aftergo.Timeout)
+			}
+			if valid {
+				run.spawnResults[index] = event
+				delete(results, event.Target)
+			}
+		})
 	}
-	return result
+	if len(input.Entries) > 0 {
+		results := make(map[aftergo.EntryTarget]int, len(input.Entries))
+		for _, target := range input.Entries {
+			results[target] = len(run.entryResults)
+			run.entryResults = append(run.entryResults, aftergo.EntryEvent{Target: target, Status: missing})
+		}
+		aftergo.ReadLines(context.Background(), run.Out.O, aftergo.EntryEventLine, func(event aftergo.EntryEvent) {
+			index, sent := results[event.Target]
+			if !sent {
+				return
+			}
+			left, right := event.LeftInstance, event.RightInstance
+			if event.Status == aftergo.Covered && left > 0 && right > 0 && left != right ||
+				event.Status == aftergo.Timeout && (left > 0 && right == 0 || left == 0 && right > 0) {
+				run.entryResults[index] = event
+				delete(results, event.Target)
+			}
+		})
+	}
 }
 
 func coveredPairs(signals []*feedback.CoverageSignal) []bug.Pair {
@@ -432,7 +431,6 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	var entry *entryCorpus
 	var coverage *pairCoverage
 	var coverageSession pairCoverageSession
-	var scheduleTurn atomic.Uint64
 	if !replay {
 		adapter = GetAdapter(cfg.Granularity)
 		pairCorpus = adapter.newCorpusContext(session, &cfg.Phase, cfg.DisabledInference)
@@ -443,15 +441,12 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		if gort != nil {
 			gort.coverage = coverage
 			spawn = newSpawnCorpus(session)
+			spawn.coverage = coverage
 			gort.spawn = spawn
 			entry = newEntryCorpus(session, !cfg.DisableEntryReduction)
 			entry.coverage = coverage
 			entry.logPruned = debug
 			gort.entry = entry
-			if cfg.RandomSelect {
-				spawn.setRandom(cfg.RandomSeed)
-				entry.setRandom(cfg.RandomSeed)
-			}
 		} else if functions, ok := pairCorpus.(*CorpusFunc); ok {
 			functions.coverage = coverage
 		}
@@ -465,6 +460,9 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	if coverage != nil {
 		coverageSession = pairCoverageSession{
 			Session: wid, Bin: cfg.Bin, Test: cfg.Fn, Mode: adapter.Mode, PairIdentity: "site",
+		}
+		if gort != nil {
+			coverageSession.PairIdentity = "hook_site"
 		}
 		logPairCoverage("[PAIR_COVERAGE_BEGIN]", coverageSession)
 	}
@@ -503,41 +501,20 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 				disabledRules:  cfg.DisabledInference,
 			}
 			if !replay && !cfg.NoSchedule {
-				searchSpawn := spawn != nil && atomic.LoadUint32(&cfg.Phase) != 0
-				var turn uint64
-				if searchSpawn {
-					turn = scheduleTurn.Add(1)
-				}
-				spawnFirst := turn%2 == 1
-				if spawnFirst {
-					in.spawnInput = spawn.get()
-				}
-				entryFirst := searchSpawn && turn%4 >= 2
-				if in.spawnInput == nil && entryFirst {
-					in.entryInput = entry.get()
-				}
-				if in.spawnInput == nil && in.entryInput == nil {
-					in.pairInput = pairCorpus.GetInput()
-					in.tryOpPair = corpusOp.Get()
-					if searchSpawn && in.pairInput.IsEmpty() &&
-						(in.tryOpPair == nil || len(in.tryOpPair.TryPair) == 0) {
-						if !entryFirst {
-							in.entryInput = entry.get()
-						}
-						if in.entryInput == nil && !spawnFirst {
-							in.spawnInput = spawn.get()
-						}
-					}
-				}
+				in.pairInput = pairCorpus.GetInput()
+				in.tryOpPair = corpusOp.Get()
 				if work.canceled() {
 					return
 				}
 			}
-			in.spawnTrace = spawn != nil && in.pairInput.IsEmpty() &&
-				(in.tryOpPair == nil || len(in.tryOpPair.TryPair) == 0)
+			in.spawnTrace = gort != nil && (in.pairInput != nil && !in.pairInput.Batch.Empty() ||
+				in.pairInput.IsEmpty() && (in.tryOpPair == nil || len(in.tryOpPair.TryPair) == 0))
 			attempt := attempts.Add(1)
 			e := Executor{}
 			run := RunContext{In: in, preExec: atomic.LoadUint32(&cfg.Phase) == 0, Out: e.RunContext(session, in)}
+			if err := session.Err(); !run.Out.started && err != nil && errors.Is(run.Out.Err, err) {
+				return
+			}
 			if in.groupMembers != "" {
 				if replay {
 					run.groupStatus, run.groupDetails, run.replay = groupReplayResult(run.Out.O, in.groupMembers, in.groupRepeat, testProcessAborted(run.Out.Err))
@@ -552,15 +529,14 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			// consuming results while the workers are still finishing.
 			outcome := run.executionOutcome(cfg.Fn)
 			counts[outcome].Add(1)
-			if in.spawnInput != nil {
-				run.spawnResult = classifySpawn(session, &run, outcome)
+			run.readInstanceResults(outcome)
+			for _, result := range run.spawnResults {
 				fmt.Printf("[AFTERGO_RESULT] session=%d test=%q attempt=%d status=%s parent_instance=%d entry_instance=%d input=%s\n",
-					wid, cfg.Fn, attempt, run.spawnResult.Status, run.spawnResult.Instance, run.spawnResult.EntryInstance, in.spawnInput)
+					wid, cfg.Fn, attempt, result.Status, result.Instance, result.EntryInstance, result.Target)
 			}
-			if in.entryInput != nil {
-				run.entryResult = classifyEntry(context.Background(), &run, outcome)
+			for _, result := range run.entryResults {
 				fmt.Printf("[ENTRY_RESULT] session=%d test=%q attempt=%d status=%s left_instance=%d right_instance=%d input=%s\n",
-					wid, cfg.Fn, attempt, run.entryResult.Status, run.entryResult.LeftInstance, run.entryResult.RightInstance, in.entryInput)
+					wid, cfg.Fn, attempt, result.Status, result.LeftInstance, result.RightInstance, result.Target)
 			}
 			if coverage != nil && run.Out.started {
 				if !in.pairInput.IsEmpty() {
@@ -671,7 +647,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 					launches = append(launches, trace)
 				})
 				tree = newInstanceTree(session, instanceEdges, launches)
-				if ctx.In.entryInput == nil && ctx.In.spawnInput == nil && entry.addTrace(tree) {
+				if (ctx.In.pairInput == nil || ctx.In.pairInput.Batch.Empty()) && entry.addTrace(tree) {
 					madeProgress = true
 				}
 			}
@@ -703,22 +679,31 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 					time.Now().String(), wid, len(pairSignals), len(opSignals)))
 			}
 			madeProgress = madeProgress || newEdges > 0 || pairCorpus.InPreExec()
-			var instancePair pairIDs
-			if target := ctx.In.entryInput; target != nil && entry.apply(*target, ctx.entryResult.Status, cfg.UseMutate) {
-				madeProgress = true
-				tree.mutateEntry(ctx.entryResult, cfg.DisabledInference, entry, spawn)
-				if left, right := target.Left.Site(), target.Right.Site(); left != right {
-					instancePair = unorderedPairIDs(left, right)
+			var instancePairs []pairIDs
+			var instanceHit, instanceTimeout bool
+			for _, result := range ctx.entryResults {
+				instanceHit = instanceHit || result.Status == aftergo.Covered
+				instanceTimeout = instanceTimeout || result.Status == aftergo.Timeout
+				if entry.apply(result.Target, result.Status, cfg.UseMutate) {
+					madeProgress = true
+					tree.mutateEntry(result, cfg.DisabledInference, entry, spawn)
+					if ids := entryPairIDs(result.Target); ids.first != ids.second {
+						instancePairs = append(instancePairs, ids)
+					}
 				}
 			}
 			if cfg.UseMutate {
-				if ctx.In.spawnInput != nil && spawn.apply(*ctx.In.spawnInput, ctx.spawnResult.Status) {
-					madeProgress = true
-					tree.mutateAfter(ctx.spawnResult, cfg.DisabledInference, spawn)
+				for _, result := range ctx.spawnResults {
+					instanceHit = instanceHit || result.Status == aftergo.Covered
+					instanceTimeout = instanceTimeout || result.Status == aftergo.Timeout
+					if spawn.apply(result.Target, result.Status) {
+						madeProgress = true
+						tree.mutateAfter(result, cfg.DisabledInference, spawn)
+					}
 				}
 				var newlyCovered []feedback.ConcurrencyPair
-				if instancePair != (pairIDs{}) {
-					newlyCovered = gortToConcurrencyPairsContext(session, gort.applySignals(pairSignals, instancePair))
+				if gort != nil && (instanceHit || instanceTimeout || len(pairSignals) > 0) {
+					newlyCovered = gortToConcurrencyPairsContext(session, gort.applySignals(pairSignals, instancePairs, instanceHit, instanceTimeout))
 				} else if len(pairSignals) > 0 {
 					newlyCovered = pairCorpus.ApplyConcurrencySignals(pairSignals)
 				}

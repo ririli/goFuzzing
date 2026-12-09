@@ -10,10 +10,26 @@ import (
 
 const (
 	TraceEnv  = "GOPIE_AFTERGO_TRACE"
+	BatchEnv  = "GOPIE_INSTANCE_PAIRS"
 	InputEnv  = "InputSpawn"
 	TraceLine = "[AFTERGO_TRACE] "
 	EventLine = "{AFTERGO} "
 )
+
+// Batch carries the path-selected targets in one scheduling execution.
+type Batch struct {
+	Entries []EntryTarget `json:"entries,omitempty"`
+	Spawns  []Target      `json:"spawns,omitempty"`
+}
+
+func (b Batch) Empty() bool {
+	return len(b.Entries) == 0 && len(b.Spawns) == 0
+}
+
+func (b Batch) String() string {
+	data, _ := json.Marshal(b)
+	return string(data)
+}
 
 // Trace contains one parent's confirmed launches in order. Only the prefix
 // through the last AfterGo reached by this parent is reported.

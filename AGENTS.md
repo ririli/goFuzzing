@@ -21,10 +21,12 @@ GoPie 是用于并发缺陷研究的 Go 原型，通过 AST 插桩和调度搜�
 
 | 项目 | 统一取值 |
 |---|---|
-| fuzz | `--timeout 300 --fuzz-time 2400 --recover-timeout 200` |
+| fuzz | `--timeout 500 --fuzz-time 2400 --recover-timeout 200` |
 | fuzz 并发 | 4 个测试函数 × 每测试 4 子进程，共 16 个被测进程 |
-| 搜索限制 | `MaxExecution=250`、`MaxQuit=32`、`MaxPreExecRound=30`、`SingleCrash=false` |
+| 搜索限制 | `MaxExecution=250`、`MaxQuit=64`、`MaxPreExecRound=30`、`SingleCrash=false` |
 | 原生 race 基线 | `--count 200 --extend-on-new-defect 50 --timeout-minutes 40` |
+
+- 2026-12-09 起：单次执行超时 300→500、`MaxQuit` 32→64（减少 300s 单次截断与预执行后快速无进展早停）；`MaxExecution`、`MaxPreExecRound`、`SingleCrash`、`--recover-timeout` 不变。
 
 - 不在同一实验资源预算内并行启动 G/F 或多个项目，以免超卖并发、影响调度与实验可比性。
 - 中断后沿用原路径和 `--resume`。保留 `.done`、`.prepared`、结果及源码，不重新插桩；完成标记不等于执行成功或覆盖完整，必须核对日志、返回码和预期包清单。

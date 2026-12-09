@@ -137,14 +137,14 @@ func TestInstanceMutationAfterGoUsesCreationOccurrences(t *testing.T) {
 	}
 	spawn := newSpawnCorpus(t.Context())
 	wrongRun := newInstanceTree(t.Context(), edges, []aftergo.Trace{{Instance: 9, Path: root, Sites: []uint64{10, 10}}})
-	wrongRun.inferAfter(root, y, spawn)
+	wrongRun.inferAfter(root, y, spawn, 0.5, 0)
 	if spawn.count() != 0 {
 		t.Fatal("combined incompatible entry and launch traces")
 	}
 	tree := newInstanceTree(t.Context(), edges, []aftergo.Trace{{Instance: 1, Path: root, Sites: []uint64{10, 10}}})
-	tree.inferAfter(root, x1, spawn)
-	tree.inferAfter(root, x2, spawn)
-	tree.inferAfter(root, y, spawn)
+	tree.inferAfter(root, x1, spawn, 0.5, 0)
+	tree.inferAfter(root, x2, spawn, 0.5, 0)
+	tree.inferAfter(root, y, spawn, 0.5, 0)
 	expected := map[aftergo.Target]bool{
 		{OwnerPath: root, AfterSite: 10, AfterSeq: 2, EntryPath: x1}: true,
 		{OwnerPath: root, AfterSite: 10, AfterSeq: 1, EntryPath: y}:  true,
@@ -174,6 +174,10 @@ func TestCandidateTwoChildProcess(t *testing.T) {
 		go func() {
 			defer running.Done()
 			goroutine.ChildSpawnEntry(launch)
+			if os.Getenv("Input") != "" {
+				goroutine.Enter(site, 0)
+				defer goroutine.Exit(site)
+			}
 			if body != nil {
 				body()
 			}
@@ -184,7 +188,7 @@ func TestCandidateTwoChildProcess(t *testing.T) {
 	start(20, func() { start(40, nil) })
 	start(30, nil)
 	running.Wait()
-	if os.Getenv(aftergo.InputEnv) == "" && os.Getenv(aftergo.EntryInputEnv) == "" {
+	if os.Getenv(aftergo.BatchEnv) == "" {
 		fmt.Fprintln(os.Stderr, "[COVERED] 10,40|:10,:40|1.00|observed;")
 	}
 	goroutine.PrintGoroutinePairs()

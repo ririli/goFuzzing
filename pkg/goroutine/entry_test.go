@@ -14,7 +14,7 @@ func TestEntryMatchesSameSiteByCreationPath(t *testing.T) {
 		target: aftergo.NewEntryTarget(root.Child(42, 1), root.Child(42, 2)),
 		gate:   barrierGate{release: make(chan struct{})},
 	}
-	run := &spawnRun{trace: true, entry: control, timeout: time.Second}
+	run := &spawnRun{trace: true, entries: []*entryControl{control}, timeout: time.Second}
 	run.parents.Store(1, &spawnParent{instance: 1, path: root})
 	first, second, unrelated := run.prepare(42, 1), run.prepare(42, 1), run.prepare(42, 1)
 	run.enterChild(unrelated, 30)

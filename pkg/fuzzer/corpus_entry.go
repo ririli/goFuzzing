@@ -25,7 +25,8 @@ type entryGroup struct {
 	hasExact   bool
 	seeded     bool
 	next       int
-	dispatches int
+	dispatches uint64
+	ready      aftergo.EntryTarget
 	retries    map[aftergo.EntryTarget]struct{}
 }
 
@@ -220,6 +221,10 @@ func (p *entryCorpus) legacyPairs(pairs map[string]*feedback.GortPairInfo) map[s
 		return nil
 	}
 	defer p.mu.RUnlock()
+	return p.legacyPairsLocked(pairs)
+}
+
+func (p *entryCorpus) legacyPairsLocked(pairs map[string]*feedback.GortPairInfo) map[string]*feedback.GortPairInfo {
 	if len(p.seen) == 0 {
 		return pairs
 	}
@@ -245,13 +250,13 @@ func (p *entryCorpus) get() *aftergo.EntryTarget {
 	for len(p.pending) > 0 {
 		selected, ok := selectPairs(&p.sessionWork, p.pending, 1, func(key string) float64 {
 			group := p.pending[key]
-			return group.confidence*10 - float64(group.dispatches)*0.25
+			return p.groupWeight(group)
 		})
 		if !ok || len(selected) == 0 {
 			return nil
 		}
 		group := selected[0].pair
-		target := p.nextTarget(group)
+		target := p.peek(group)
 		if p.canceled() {
 			return nil
 		}
@@ -259,14 +264,33 @@ func (p *entryCorpus) get() *aftergo.EntryTarget {
 			delete(p.pending, selected[0].key)
 			continue
 		}
-		attempt := p.tried[target]
-		attempt.count++
-		attempt.inFlight = true
-		p.tried[target] = attempt
-		group.dispatches++
+		p.dispatch(group)
 		return &target
 	}
 	return nil
+}
+
+// Cache the next selector while it competes for a batch slot.
+func (p *entryCorpus) peek(group *entryGroup) aftergo.EntryTarget {
+	if group.ready == (aftergo.EntryTarget{}) {
+		group.ready = p.nextTarget(group)
+	}
+	return group.ready
+}
+
+func (p *entryCorpus) groupWeight(group *entryGroup) float64 {
+	attempt := p.tried[group.ready]
+	return gortPairWeight(group.confidence, group.dispatches, attempt.timeouts)
+}
+
+func (p *entryCorpus) dispatch(group *entryGroup) {
+	target := group.ready
+	group.ready = aftergo.EntryTarget{}
+	group.dispatches++
+	attempt := p.tried[target]
+	attempt.count++
+	attempt.inFlight = true
+	p.tried[target] = attempt
 }
 
 func (p *entryCorpus) nextTarget(group *entryGroup) aftergo.EntryTarget {
@@ -301,16 +325,16 @@ func (p *entryCorpus) nextTarget(group *entryGroup) aftergo.EntryTarget {
 		return target
 	}
 	var best aftergo.EntryTarget
-	var bestCost int
+	var bestWeight float64
 	for target := range group.retries {
 		if p.canceled() {
 			return aftergo.EntryTarget{}
 		}
 		attempt := p.tried[target]
-		cost := attempt.count + attempt.timeouts*2
-		if !attempt.inFlight && (best.Left == "" || cost < bestCost || cost == bestCost &&
+		weight := gortPairWeight(group.confidence, uint64(attempt.count), attempt.timeouts)
+		if !attempt.inFlight && (best.Left == "" || weight > bestWeight || weight == bestWeight &&
 			(target.Left < best.Left || target.Left == best.Left && target.Right < best.Right)) {
-			best, bestCost = target, cost
+			best, bestWeight = target, weight
 		}
 	}
 	return best

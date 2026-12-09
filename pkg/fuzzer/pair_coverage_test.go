@@ -66,11 +66,16 @@ func TestPairCoverageDeduplicatesStaticAndInstanceTargets(t *testing.T) {
 	pair := &feedback.GortPairInfo{Gid1: 20, Gid2: 10}
 	staticRun := RunContext{In: Input{pairInput: &PairInput{Pairs: []feedback.ConcurrencyPair{pair}}}, Out: Output{started: true}}
 	coverage.recordRun(&staticRun, nil)
-	otherRun := RunContext{In: Input{entryInput: &otherTarget}, Out: Output{started: true}}
+	otherRun := RunContext{
+		In:           Input{pairInput: &PairInput{Batch: aftergo.Batch{Entries: []aftergo.EntryTarget{otherTarget}}}},
+		Out:          Output{started: true},
+		entryResults: []aftergo.EntryEvent{{Target: otherTarget, Status: aftergo.Unmatched}},
+	}
 	coverage.recordRun(&otherRun, nil)
 	run := RunContext{
-		In: Input{entryInput: &target}, Out: Output{started: true},
-		entryResult: aftergo.EntryEvent{Target: target, Status: aftergo.Covered, LeftInstance: 2, RightInstance: 4},
+		In:           Input{pairInput: &PairInput{Batch: aftergo.Batch{Entries: []aftergo.EntryTarget{target}}}},
+		Out:          Output{started: true},
+		entryResults: []aftergo.EntryEvent{{Target: target, Status: aftergo.Covered, LeftInstance: 2, RightInstance: 4}},
 	}
 	coverage.recordRun(&run, nil)
 	coverage.recordRun(&run, nil)
@@ -94,8 +99,9 @@ func TestPairCoverageExcludesPreExecObservedTargetEvenIfDispatched(t *testing.T)
 	observed := &feedback.GortPairInfo{Gid1: 20, Gid2: 10, IsObserved: true}
 	coverage.collect(t.Context(), []feedback.ConcurrencyPair{observed}, ModeGoroutine, "", true)
 	run := RunContext{
-		In: Input{entryInput: &target}, Out: Output{started: true},
-		entryResult: aftergo.EntryEvent{Target: target, Status: aftergo.Covered, LeftInstance: 2, RightInstance: 3},
+		In:           Input{pairInput: &PairInput{Batch: aftergo.Batch{Entries: []aftergo.EntryTarget{target}}}},
+		Out:          Output{started: true},
+		entryResults: []aftergo.EntryEvent{{Target: target, Status: aftergo.Covered, LeftInstance: 2, RightInstance: 3}},
 	}
 	coverage.recordRun(&run, nil)
 	summary := coverage.summarize(pairCoverageSession{Mode: ModeGoroutine})

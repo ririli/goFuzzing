@@ -56,12 +56,13 @@ type siteCoverage struct {
 // Pair statistics belong to one monitor session and share the same unordered
 // site key across static dispatches and instance entry selectors.
 type pairCoverage struct {
-	mu    sync.Mutex
-	sites map[pairIDs]*siteCoverage
+	mu         sync.Mutex
+	sites      map[pairIDs]*siteCoverage
+	afterSites map[pairIDs]*targetCoverage
 }
 
 func newPairCoverage() *pairCoverage {
-	return &pairCoverage{sites: make(map[pairIDs]*siteCoverage)}
+	return &pairCoverage{sites: make(map[pairIDs]*siteCoverage), afterSites: make(map[pairIDs]*targetCoverage)}
 }
 
 func (p *pairCoverage) site(ids pairIDs) *siteCoverage {
@@ -75,6 +76,30 @@ func (p *pairCoverage) site(ids pairIDs) *siteCoverage {
 
 func entryPairIDs(target aftergo.EntryTarget) pairIDs {
 	return unorderedPairIDs(target.Left.Site(), target.Right.Site())
+}
+
+// AfterGo and entry at the same go statement are distinct hooks. The
+// ordered sites here identify an AfterGo hook followed by an entry hook.
+func (p *pairCoverage) afterSite(target aftergo.Target) *targetCoverage {
+	ids := pairIDs{target.AfterSite, target.EntryPath.Site()}
+	if ids.second == 0 {
+		ids.second = target.ChildSite
+	}
+	site := p.afterSites[ids]
+	if site == nil {
+		site = &targetCoverage{}
+		p.afterSites[ids] = site
+	}
+	return site
+}
+
+func (p *pairCoverage) generateAfter(target aftergo.Target, rule inference.Rule) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.afterSite(target).generate(pairOrigin{rule, anchorRendezvous})
 }
 
 func (p *pairCoverage) generateSite(ids pairIDs, origin pairOrigin) {
@@ -198,16 +223,7 @@ func (p *pairCoverage) collect(ctx context.Context, pairs []feedback.Concurrency
 }
 
 func (p *pairCoverage) recordRun(run *RunContext, signals []*feedback.CoverageSignal) {
-	if !run.Out.started {
-		return
-	}
-	if target := run.In.entryInput; target != nil {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		p.site(entryPairIDs(*target)).record(run.entryResult.Status)
-		return
-	}
-	if run.In.spawnInput != nil || run.In.pairInput.IsEmpty() {
+	if !run.Out.started || run.In.pairInput.IsEmpty() {
 		return
 	}
 	matched := make(map[pairIDs]string)
@@ -221,6 +237,12 @@ func (p *pairCoverage) recordRun(run *RunContext, signals []*feedback.CoverageSi
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	for _, result := range run.entryResults {
+		p.site(entryPairIDs(result.Target)).record(result.Status)
+	}
+	for _, result := range run.spawnResults {
+		p.afterSite(result.Target).record(result.Status)
+	}
 	for _, pair := range run.In.pairInput.Pairs {
 		ids := unorderedPairIDs(pair.ID1(), pair.ID2())
 		p.site(ids).record(matched[ids])
@@ -334,6 +356,9 @@ func (p *pairCoverage) summarize(session pairCoverageSession) pairCoverageSummar
 		if !preExecObserved {
 			summary.addPair(rows, site.targetCoverage)
 		}
+	}
+	for _, site := range p.afterSites {
+		summary.addPair(rows, *site)
 	}
 	for bucket, counts := range rows {
 		summary.Rows = append(summary.Rows, pairCoverageRow{

@@ -24,38 +24,57 @@ const (
 
 // pointControl requires one arrival per distinct side and a single terminal result.
 func (c *Config) pointControl(gid uint64) {
+	reportSiteArrivals(c.beginSiteArrivals(gid))
+}
+
+func (c *Config) beginSiteArrivals(gid uint64) []gateArrival {
 	if atomic.LoadUint32(&c.hasActive) == 0 {
-		return
+		return nil
 	}
 	if !c.isActive(gid) {
-		return
+		return nil
 	}
 
 	c.mu.RLock()
 	gates := append([]*barrierGate(nil), c.barriers[gid]...)
 	c.mu.RUnlock()
 
+	// Register every matching arrival before any of them can block this hook.
+	arrivals := make([]gateArrival, 0, len(gates))
 	for _, gate := range gates {
 		bit := int32(1)
 		if gid == gate.id2 {
 			bit = 2
 		}
-		switch gate.arrive(bit, c.BarrierTimeout) {
+		arrivals = append(arrivals, gate.begin(bit, c.BarrierTimeout))
+	}
+	return arrivals
+}
+
+func reportSiteArrivals(arrivals []gateArrival) {
+	for _, arrival := range arrivals {
+		switch arrival.wait() {
 		case gateCovered:
-			fmt.Printf("{COVERED} {%v, %v}\n", gate.id1, gate.id2)
+			fmt.Printf("{COVERED} {%v, %v}\n", arrival.gate.id1, arrival.gate.id2)
 		case gateTimeout:
-			fmt.Printf("{TIMEOUT} {%v, %v}\n", gate.id1, gate.id2)
+			fmt.Printf("{TIMEOUT} {%v, %v}\n", arrival.gate.id1, arrival.gate.id2)
 		}
 	}
 }
 
-// Only the arrival that transitions the gate to a terminal state reports it.
-func (gate *barrierGate) arrive(bit int32, timeout time.Duration) gateResult {
+type gateArrival struct {
+	gate    *barrierGate
+	bit     int32
+	timer   *time.Timer
+	covered bool
+}
+
+func (gate *barrierGate) begin(bit int32, timeout time.Duration) gateArrival {
 	for {
 		state := atomic.LoadInt32(&gate.arrived)
 		// Each side participates once; a completed gate never delays loops.
 		if state >= 3 || state&bit != 0 {
-			return gatePending
+			return gateArrival{}
 		}
 		next := state | bit
 		if !atomic.CompareAndSwapInt32(&gate.arrived, state, next) {
@@ -63,20 +82,30 @@ func (gate *barrierGate) arrive(bit int32, timeout time.Duration) gateResult {
 		}
 		if next == 3 {
 			close(gate.release)
-			return gateCovered
+			return gateArrival{gate: gate, covered: true}
 		}
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		select {
-		case <-gate.release:
-		case <-timer.C:
-			if atomic.CompareAndSwapInt32(&gate.arrived, bit, 4) {
-				close(gate.release)
-				return gateTimeout
-			}
-		}
+		return gateArrival{gate: gate, bit: bit, timer: time.NewTimer(timeout)}
+	}
+}
+
+// Only the arrival that transitions a gate to a terminal state reports it.
+func (a gateArrival) wait() gateResult {
+	if a.covered {
+		return gateCovered
+	}
+	if a.timer == nil {
 		return gatePending
 	}
+	defer a.timer.Stop()
+	select {
+	case <-a.gate.release:
+	case <-a.timer.C:
+		if atomic.CompareAndSwapInt32(&a.gate.arrived, a.bit, 4) {
+			close(a.gate.release)
+			return gateTimeout
+		}
+	}
+	return gatePending
 }
 
 // isActive 判断goroutine是否处于活动调度状态

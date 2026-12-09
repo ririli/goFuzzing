@@ -148,7 +148,7 @@ func (t instanceTree) afterTarget(owner, entry aftergo.Path, site uint64, seq in
 	return aftergo.Target{Owner: owner.Site(), OwnerPath: owner, AfterSite: site, AfterSeq: seq, EntryPath: entry}
 }
 
-func (t instanceTree) inferAfter(owner, entry aftergo.Path, spawn *spawnCorpus) {
+func (t instanceTree) inferAfter(owner, entry aftergo.Path, spawn *spawnCorpus, confidence float64, rule inference.Rule) {
 	branch := t.edges[owner.BranchTo(entry)]
 	sites := t.launches[owner]
 	if !t.confirmed(owner, branch.Site, branch.Seq) {
@@ -158,7 +158,7 @@ func (t instanceTree) inferAfter(owner, entry aftergo.Path, spawn *spawnCorpus) 
 		if t.canceled() {
 			return
 		}
-		spawn.add(t.afterTarget(owner, entry, sites[index], index+1))
+		spawn.add(t.afterTarget(owner, entry, sites[index], index+1), confidence, rule)
 	}
 }
 
@@ -177,9 +177,9 @@ func (t instanceTree) mutateEntry(event aftergo.EntryEvent, disabled inference.D
 			entry.addTarget(aftergo.NewEntryTarget(fixed, replacement), confidence, rule)
 			switch {
 			case fixed.AncestorOf(replacement):
-				t.inferAfter(fixed, replacement, spawn)
+				t.inferAfter(fixed, replacement, spawn, confidence, rule)
 			case replacement.AncestorOf(fixed):
-				t.inferAfter(replacement, fixed, spawn)
+				t.inferAfter(replacement, fixed, spawn, confidence, rule)
 			}
 		})
 	}
@@ -197,9 +197,9 @@ func (t instanceTree) mutateAfter(event aftergo.Event, disabled inference.Disabl
 		return
 	}
 	if next := owner.BranchTo(entry); next != entry {
-		t.inferAfter(next, entry, spawn)
+		t.inferAfter(next, entry, spawn, 0.3, 0)
 	}
-	t.neighbors(entry, disabled, func(replacement aftergo.Path, _ float64, _ inference.Rule) {
-		spawn.add(t.afterTarget(owner, replacement, target.AfterSite, target.AfterSeq))
+	t.neighbors(entry, disabled, func(replacement aftergo.Path, confidence float64, rule inference.Rule) {
+		spawn.add(t.afterTarget(owner, replacement, target.AfterSite, target.AfterSeq), confidence, rule)
 	})
 }

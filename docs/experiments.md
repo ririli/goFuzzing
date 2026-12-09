@@ -36,7 +36,7 @@ bash scripts/run_full.sh \
   --bin-dir /home/riri/projects/gopie/testbins/beegoG \
   --out-dir /home/riri/realProjects/BEEGO/beegoG/gopieRes \
   --granularity goroutine \
-  --timeout 300 --fuzz-time 2400 --recover-timeout 200 \
+  --timeout 500 --fuzz-time 2400 --recover-timeout 200 \
   --resume
 ```
 
@@ -44,7 +44,7 @@ F 阶段对应使用 `--mode F`、`beegoF` 和 `--granularity function`，其余
 
 G 模式新准备的源码默认包含 AfterGo 插桩。使用 `prepare_copy.sh --mode G --no-aftergo` 生成只有原入口控制点的 G 副本。单独插桩时，`inst` 和 `fuzz --task inst` 也接受 `--no-aftergo`。准备日志和 `.prepared` 会记录实际设置。旧标记沿用旧版入口插桩。继续已有实验时复用原副本和二进制，比较开关效果时分别从原始副本准备。
 
-G 模式预执行准备入口种子。实例级入口目标会合后，父、子、兄弟变异得到的祖先–子孙关系会转成 AfterGo 目标。AfterGo 会合后，可沿创建路径下移等待方，也可用父、子、兄弟关系替换入口。候选来自覆盖该目标的同一次执行。运行日志中的 `[AFTERGO_RESULT]` 记录目标路径、创建序号和会合、超时、未匹配或中断的结果。会合表示两个 hook 到齐，缺陷仍由原有 race 和 panic 检测报告。已有 AfterGo 插桩副本重新编译即可使用新调度。旧版二进制仍能使用原有入口与操作调度。
+G 模式预执行准备入口种子。实例级入口目标会合后，父、子、兄弟变异得到的祖先–子孙关系会转成 AfterGo 目标。AfterGo 会合后，可沿创建路径下移等待方，也可用父、子、兄弟关系替换入口。候选来自覆盖该目标的同一次执行。运行日志中的 `[AFTERGO_RESULT]` 记录目标路径、创建序号和会合、超时、未匹配或中断的结果。会合表示两个 hook 到齐，缺陷仍由原有 race 和 panic 检测报告。G 模式的站点入口 pair、实例入口 pair、AfterGo pair 共享同一批次配额，按置信度 × 10 − 超时次数 × 2 − 派发次数 × 0.25 统一排序，取分数最高的候选。实例入口按组累计派发次数，超时反馈记到具体实例目标。批次有会合超时且没有命中时，下一批的配额翻倍，最多 64 对。每个目标分别记录结果。已有插桩源码重新编译即可识别批量实例输入，沿用旧二进制时只有原有站点入口与操作调度协议可用。
 
 G 模式的 `[GORT_INSTANCE_EDGE]` 供预执行构建动态创建路径，`[PRESTAGE]` 中的 `entry_groups` 记录能展开实例目标的组数。`[ENTRY_RESULT]` 记录普通入口目标的执行结果，`[ENTRY_REDUCTION]` 统计因直系创建关系跳过的目标。调试日志会列出具体被剪的目标。对照时在同一份已插桩二进制上用 `run_full.sh --no-entry-reduction` 关闭直系剪枝，保留实例级控制。使用独立结果目录，续跑沿用同一设置。
 

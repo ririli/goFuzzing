@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"toolkit/internal/aftergo"
 	"toolkit/pkg/feedback"
 )
 
@@ -47,10 +48,10 @@ type PairCorpus interface {
 	ModeName() string
 }
 
-// PairInput 表示通过 Input 环境变量传给测试二进制的输入。
-// 它统一了 goroutine 对（GortPairInfo）与函数对（SuspiciousPairInfo）。
+// PairInput holds the site and instance targets for one execution.
 type PairInput struct {
 	Pairs []feedback.ConcurrencyPair
+	aftergo.Batch
 }
 
 // pairSignalKey 生成方向无关的信号匹配键（较小 ID 在前），
@@ -77,7 +78,15 @@ func (pi *PairInput) ToString() string {
 
 // IsEmpty 在没有配对时返回 true。
 func (pi *PairInput) IsEmpty() bool {
-	return pi == nil || len(pi.Pairs) == 0
+	return pi == nil || len(pi.Pairs) == 0 && pi.Batch.Empty()
+}
+
+func (pi *PairInput) description() string {
+	sites := pi.ToString()
+	if pi == nil || pi.Batch.Empty() {
+		return sites
+	}
+	return sites + pi.Batch.String()
 }
 
 // toGortPairs 将 []ConcurrencyPair 转换为 []*GortPairInfo。

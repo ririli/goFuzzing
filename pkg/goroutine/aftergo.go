@@ -16,14 +16,18 @@ var activeSpawnRun atomic.Pointer[spawnRun]
 type spawnRun struct {
 	parents sync.Map // runtime goroutine ID -> *spawnParent
 	trace   bool
+	spawns  []*spawnControl
+	entries []*entryControl
+	timeout time.Duration
+	edgesMu sync.Mutex
+	edges   []aftergo.EntryEdge
+}
+
+type spawnControl struct {
 	target  aftergo.Target
 	bound   atomic.Int64
 	childID atomic.Int64
-	gate    *barrierGate
-	timeout time.Duration
-	entry   *entryControl
-	edgesMu sync.Mutex
-	edges   []aftergo.EntryEdge
+	gate    barrierGate
 }
 
 type spawnParent struct {
@@ -41,31 +45,50 @@ type Spawn struct {
 	parent *spawnParent
 	site   uint64
 	seq    int
-	child  bool
 	path   aftergo.Path
 }
 
 func parseSpawnInput() {
-	raw := os.Getenv(aftergo.InputEnv)
-	entry := os.Getenv(aftergo.EntryInputEnv)
+	raw := os.Getenv(aftergo.BatchEnv)
 	trace := os.Getenv(aftergo.TraceEnv) == "1"
-	if raw == "" && entry == "" && !trace {
+	var batch aftergo.Batch
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &batch); err != nil {
+			fmt.Fprintln(os.Stderr, "[GOPIE] invalid", aftergo.BatchEnv)
+			batch = aftergo.Batch{}
+		}
+	} else if raw := os.Getenv(aftergo.InputEnv); raw != "" {
+		var target aftergo.Target
+		if err := json.Unmarshal([]byte(raw), &target); err != nil {
+			fmt.Fprintln(os.Stderr, "[GOPIE] invalid InputSpawn")
+		} else {
+			batch.Spawns = append(batch.Spawns, target)
+		}
+	} else if raw := os.Getenv(aftergo.EntryInputEnv); raw != "" {
+		var target aftergo.EntryTarget
+		if err := json.Unmarshal([]byte(raw), &target); err != nil {
+			fmt.Fprintln(os.Stderr, "[GOPIE] invalid InputEntry")
+		} else {
+			batch.Entries = append(batch.Entries, target)
+		}
+	}
+	if batch.Empty() && !trace {
 		return
 	}
 	run := &spawnRun{trace: trace, timeout: cfg.BarrierTimeout}
-	if raw != "" {
-		if err := json.Unmarshal([]byte(raw), &run.target); err != nil || !run.target.Valid() {
-			fmt.Fprintln(os.Stderr, "[GOPIE] invalid InputSpawn")
-		} else {
-			run.gate = &barrierGate{release: make(chan struct{})}
+	seenSpawn := make(map[aftergo.Target]bool)
+	for _, target := range batch.Spawns {
+		if target.Valid() && !seenSpawn[target] {
+			seenSpawn[target] = true
+			run.spawns = append(run.spawns, &spawnControl{target: target, gate: barrierGate{release: make(chan struct{})}})
 		}
 	}
-	if entry != "" {
-		var target aftergo.EntryTarget
-		if err := json.Unmarshal([]byte(entry), &target); err != nil || !target.Valid() || raw != "" {
-			fmt.Fprintln(os.Stderr, "[GOPIE] invalid InputEntry")
-		} else {
-			run.entry = &entryControl{target: target, gate: barrierGate{release: make(chan struct{})}}
+	seenEntry := make(map[aftergo.EntryTarget]bool)
+	for _, target := range batch.Entries {
+		target = aftergo.NewEntryTarget(target.Left, target.Right)
+		if target.Valid() && !seenEntry[target] {
+			seenEntry[target] = true
+			run.entries = append(run.entries, &entryControl{target: target, gate: barrierGate{release: make(chan struct{})}})
 		}
 	}
 	activeSpawnRun.CompareAndSwap(nil, run)
@@ -109,21 +132,21 @@ func (run *spawnRun) prepare(site uint64, instance int) Spawn {
 	parent := value.(*spawnParent)
 	parent.next++
 	launch := Spawn{run: run, parent: parent, site: site, seq: parent.next, path: parent.path.Child(site, parent.next)}
-	if run.gate != nil && run.target.EntryPath == "" && parent.gid == run.target.Owner &&
-		(run.target.OwnerPath == "" || parent.path == run.target.OwnerPath) &&
-		site == run.target.ChildSite && launch.seq == run.target.ChildSeq {
-		launch.child = run.bound.CompareAndSwap(0, int64(instance))
+	for _, control := range run.spawns {
+		target := control.target
+		if target.EntryPath == "" && parent.gid == target.Owner &&
+			(target.OwnerPath == "" || parent.path == target.OwnerPath) &&
+			site == target.ChildSite && launch.seq == target.ChildSeq {
+			control.bound.CompareAndSwap(0, int64(instance))
+		}
 	}
 	return launch
 }
 
 // ChildSpawnEntry is the first hook in the new goroutine.
 func ChildSpawnEntry(launch Spawn) {
-	if launch.path != "" {
+	if launch.run != nil {
 		launch.run.enterChild(launch, getCurrentGoroutineID())
-	}
-	if launch.child {
-		launch.run.arrive(1, launch.parent.instance)
 	}
 }
 
@@ -131,22 +154,43 @@ func (run *spawnRun) enterChild(launch Spawn, instance int) {
 	if instance <= 0 {
 		return
 	}
-	parent := &spawnParent{instance: instance, gid: launch.site, path: launch.path}
-	if _, loaded := run.parents.LoadOrStore(instance, parent); loaded {
-		return
+	if launch.path != "" {
+		parent := &spawnParent{instance: instance, gid: launch.site, path: launch.path}
+		if _, loaded := run.parents.LoadOrStore(instance, parent); loaded {
+			return
+		}
+		if run.trace {
+			run.edgesMu.Lock()
+			run.edges = append(run.edges, aftergo.EntryEdge{
+				Parent: launch.parent.instance, Child: instance, Site: launch.site, Seq: launch.seq, Path: launch.path,
+			})
+			run.edgesMu.Unlock()
+		}
 	}
-	if run.trace {
-		run.edgesMu.Lock()
-		run.edges = append(run.edges, aftergo.EntryEdge{
-			Parent: launch.parent.instance, Child: instance, Site: launch.site, Seq: launch.seq, Path: launch.path,
-		})
-		run.edgesMu.Unlock()
+	var pending []func()
+	for _, control := range run.entries {
+		if finish := control.begin(launch.path, instance, run.timeout); finish != nil {
+			pending = append(pending, finish)
+		}
 	}
-	if run.entry != nil {
-		run.entry.arrive(launch.path, instance, run.timeout)
+	for _, control := range run.spawns {
+		target := control.target
+		if target.EntryPath == "" {
+			if launch.seq == target.ChildSeq && launch.site == target.ChildSite &&
+				control.bound.Load() == int64(launch.parent.instance) {
+				pending = append(pending, control.begin(1, launch.parent.instance, run.timeout))
+			}
+		} else if launch.path == target.EntryPath && control.childID.CompareAndSwap(0, int64(instance)) {
+			pending = append(pending, control.begin(1, instance, run.timeout))
+		}
 	}
-	if run.gate != nil && launch.path == run.target.EntryPath && run.childID.CompareAndSwap(0, int64(instance)) {
-		run.arrive(1, instance)
+	// Enter follows this hook in instrumented goroutines. Register its site
+	// arrivals before blocking on a path-selected target in the same batch.
+	if len(pending) > 0 {
+		reportSiteArrivals(cfg.beginSiteArrivals(launch.site))
+		for _, finish := range pending {
+			finish()
+		}
 	}
 }
 
@@ -161,36 +205,47 @@ func AfterGo(launch Spawn) {
 		parent.sites = append(parent.sites, launch.site)
 		parent.mu.Unlock()
 	}
-	if run.gate == nil || launch.site != run.target.AfterSite || launch.seq != run.target.AfterSeq {
-		return
-	}
-	if run.target.EntryPath != "" {
-		if parent.path == run.target.OwnerPath && run.bound.CompareAndSwap(0, int64(parent.instance)) {
-			run.arrive(2, parent.instance)
+	var pending []func()
+	for _, control := range run.spawns {
+		target := control.target
+		if launch.site != target.AfterSite || launch.seq != target.AfterSeq {
+			continue
 		}
-	} else if run.bound.Load() == int64(parent.instance) {
-		run.arrive(2, parent.instance)
+		if target.EntryPath != "" {
+			if parent.path != target.OwnerPath || !control.bound.CompareAndSwap(0, int64(parent.instance)) {
+				continue
+			}
+		} else if control.bound.Load() != int64(parent.instance) {
+			continue
+		}
+		pending = append(pending, control.begin(2, parent.instance, run.timeout))
+	}
+	for _, finish := range pending {
+		finish()
 	}
 }
 
-func (run *spawnRun) arrive(side int32, instance int) {
-	event := aftergo.Event{Target: run.target}
-	switch run.gate.arrive(side, run.timeout) {
-	case gateCovered:
-		event.Status = aftergo.Covered
-		event.Instance = int(run.bound.Load())
-		event.EntryInstance = int(run.childID.Load())
-	case gateTimeout:
-		event.Status = aftergo.Timeout
-		if run.target.EntryPath != "" && side == 1 {
-			event.EntryInstance = instance
-		} else {
-			event.Instance = instance
+func (c *spawnControl) begin(side int32, instance int, timeout time.Duration) func() {
+	arrival := c.gate.begin(side, timeout)
+	return func() {
+		event := aftergo.Event{Target: c.target}
+		switch arrival.wait() {
+		case gateCovered:
+			event.Status = aftergo.Covered
+			event.Instance = int(c.bound.Load())
+			event.EntryInstance = int(c.childID.Load())
+		case gateTimeout:
+			event.Status = aftergo.Timeout
+			if c.target.EntryPath != "" && side == 1 {
+				event.EntryInstance = instance
+			} else {
+				event.Instance = instance
+			}
+		default:
+			return
 		}
-	default:
-		return
+		aftergo.Write(os.Stdout, aftergo.EventLine, event)
 	}
-	aftergo.Write(os.Stdout, aftergo.EventLine, event)
 }
 
 func printSpawnTraces() {

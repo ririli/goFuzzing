@@ -107,11 +107,19 @@ func (p *CorpusGort) SetRandom(seed int64) {
 
 // GetInput 实现了 PairCorpus 接口。
 func (p *CorpusGort) GetInput() *PairInput {
-	gp := p.Get()
-	if gp == nil || len(gp.TryPair) == 0 {
+	if p.entry == nil && p.spawn == nil {
+		gp := p.Get()
+		if gp == nil || len(gp.TryPair) == 0 {
+			return nil
+		}
+		return &PairInput{Pairs: gortToConcurrencyPairsContext(p.ctx, gp.TryPair)}
+	}
+	if p.InPreExec() || !p.lock(&p.mu) {
 		return nil
 	}
-	return &PairInput{Pairs: gortToConcurrencyPairsContext(p.ctx, gp.TryPair)}
+	defer p.mu.Unlock()
+
+	return p.selectBatch()
 }
 
 // AddConcurrencyPairs 实现了 PairCorpus 接口。转换后委托给 AddPair。
@@ -370,11 +378,7 @@ func (p *CorpusGort) RefillTryPairs() {
 		return
 	}
 	p.TryPairs = make(map[string]*feedback.GortPairInfo)
-	legacy := p.SusConPairs
-	if p.entry != nil {
-		legacy = p.entry.legacyPairs(legacy)
-	}
-	candidates, ok := selectPairs(&p.sessionWork, legacy, p.selectNum, p.gortScore)
+	candidates, ok := p.selectSitePairs()
 	if !ok {
 		return
 	}
@@ -386,13 +390,25 @@ func (p *CorpusGort) RefillTryPairs() {
 	}
 }
 
+func (p *CorpusGort) selectSitePairs() ([]scoredPair[*feedback.GortPairInfo], bool) {
+	legacy := p.SusConPairs
+	if p.entry != nil {
+		legacy = p.entry.legacyPairs(legacy)
+	}
+	return selectPairs(&p.sessionWork, legacy, p.selectNum, p.gortScore)
+}
+
 // gortScore 计算goroutine pair的综合调度优先级
 func (p *CorpusGort) gortScore(key string) float64 {
 	pair, ok := p.SusConPairs[key]
 	if !ok {
 		return -1
 	}
-	return pair.Confidence*10 - float64(p.pairTimeouts[key])*2 - float64(p.attempts[key])*0.25
+	return gortPairWeight(pair.Confidence, p.attempts[key], p.pairTimeouts[key])
+}
+
+func gortPairWeight(confidence float64, attempts uint64, timeouts int) float64 {
+	return confidence*10 - float64(timeouts)*2 - float64(attempts)*0.25
 }
 
 func hasGortSignalPair(pairs map[string]*feedback.GortPairInfo, signalKey string) bool {
@@ -589,14 +605,14 @@ func (p *CorpusGort) inferFromAllCoveredLocked() int {
 // ApplySignals 应用goroutine调度有效性信号
 // 返回本轮新覆盖的 goroutine 对（从 SusConPairs → CoveredConPairs）
 func (p *CorpusGort) ApplySignals(signals []*feedback.CoverageSignal) []*feedback.GortPairInfo {
-	return p.applySignals(signals, pairIDs{})
+	return p.applySignals(signals, nil, false, false)
 }
 
 const instanceCoverageSource = "fuzz_verified_instance"
 
 // Instance coverage is shared with the legacy bookkeeping and operation
 // search, but its mutation uses the matching execution's tree.
-func (p *CorpusGort) applySignals(signals []*feedback.CoverageSignal, instancePair pairIDs) []*feedback.GortPairInfo {
+func (p *CorpusGort) applySignals(signals []*feedback.CoverageSignal, instancePairs []pairIDs, instanceHit, instanceTimeout bool) []*feedback.GortPairInfo {
 	if !p.lock(&p.mu) {
 		return nil
 	}
@@ -608,8 +624,8 @@ func (p *CorpusGort) applySignals(signals []*feedback.CoverageSignal, instancePa
 	}
 
 	coveredSigKeys := make(map[pairIDs]string)
-	if instancePair != (pairIDs{}) {
-		coveredSigKeys[instancePair] = instanceCoverageSource
+	for _, ids := range instancePairs {
+		coveredSigKeys[ids] = instanceCoverageSource
 	}
 	timeoutSigKeys := make(map[pairIDs]struct{})
 	for _, sig := range signals {
@@ -671,7 +687,7 @@ func (p *CorpusGort) applySignals(signals []*feedback.CoverageSignal, instancePa
 		}
 	}
 
-	if len(intersection) == 0 && len(timeoutSigKeys) > 0 {
+	if len(coveredSigKeys) == 0 && !instanceHit && (len(timeoutSigKeys) > 0 || instanceTimeout) {
 		p.selectNum *= 2
 		if p.selectNum > gortMaxSelectNum {
 			p.selectNum = gortMaxSelectNum
