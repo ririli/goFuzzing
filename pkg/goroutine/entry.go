@@ -9,10 +9,11 @@ import (
 )
 
 type entryControl struct {
-	target aftergo.EntryTarget
-	gate   barrierGate
-	left   atomic.Int64
-	right  atomic.Int64
+	target  aftergo.EntryTarget
+	timeout time.Duration
+	gate    barrierGate
+	left    atomic.Int64
+	right   atomic.Int64
 }
 
 func (c *entryControl) begin(path aftergo.Path, instance int, timeout time.Duration) func() {
@@ -31,7 +32,7 @@ func (c *entryControl) begin(path aftergo.Path, instance int, timeout time.Durat
 	default:
 		return nil
 	}
-	arrival := c.gate.begin(side, timeout)
+	arrival := c.gate.beginTarget(side, c.timeout, timeout)
 	return func() {
 		event := aftergo.EntryEvent{Target: c.target}
 		switch arrival.wait() {
@@ -49,6 +50,7 @@ func (c *entryControl) begin(path aftergo.Path, instance int, timeout time.Durat
 		default:
 			return
 		}
+		event.WaitMicros = arrival.waitMicros()
 		aftergo.Write(os.Stdout, aftergo.EntryEventLine, event)
 	}
 }

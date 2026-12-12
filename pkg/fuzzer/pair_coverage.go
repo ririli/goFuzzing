@@ -102,6 +102,20 @@ func (p *pairCoverage) generateAfter(target aftergo.Target, rule inference.Rule)
 	p.afterSite(target).generate(pairOrigin{rule, anchorRendezvous})
 }
 
+func (p *pairCoverage) generateGlobal(pair instancePair) {
+	if p == nil {
+		return
+	}
+	origin := pairOrigin{anchor: anchorStructure}
+	if pair.first.seq == 0 {
+		p.generateSite(entryPairIDs(pair.entryTarget()), origin)
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.afterSite(pair.afterTarget()).generate(origin)
+}
+
 func (p *pairCoverage) generateSite(ids pairIDs, origin pairOrigin) {
 	if p == nil || ids.first == 0 {
 		return

@@ -22,6 +22,7 @@ type gortEdgeKey struct {
 // CorpusGort goroutine级别并发对语料库
 // 对标 CorpusPair，但使用 GortPairInfo 替代 SuspiciousPairInfo
 type CorpusGort struct {
+	global            *globalSearch
 	disabledInference inference.Disabled
 	coverage          *pairCoverage
 	spawn             *spawnCorpus
@@ -170,21 +171,28 @@ func (p *CorpusGort) ApplyConcurrencySignals(signals []*feedback.CoverageSignal)
 // IsObserved → CoveredConPairs（Rule 0直接观测）
 // !IsObserved → SusConPairs（Rule 1-4推测）
 func (p *CorpusGort) AddPair(feedPair []*feedback.GortPairInfo) {
+	p.addPairs(feedPair)
+}
+
+func (p *CorpusGort) addPairs(feedPair []*feedback.GortPairInfo) []*feedback.GortPairInfo {
+	if len(feedPair) == 0 {
+		return nil
+	}
 	if !p.lock(&p.mu) {
-		return
+		return nil
 	}
 	defer p.mu.Unlock()
 
 	indexes, ok := p.indexPairsLocked()
 	if !ok {
-		return
+		return nil
 	}
 
 	suspectsChanged := false
 	var newlyObserved []*feedback.GortPairInfo
 	for _, pair := range feedPair {
 		if p.canceled() {
-			return
+			return newlyObserved
 		}
 		if pair == nil || pair.Gid1 == 0 || pair.Gid2 == 0 || pair.Gid1 == pair.Gid2 {
 			continue
@@ -201,11 +209,14 @@ func (p *CorpusGort) AddPair(feedPair []*feedback.GortPairInfo) {
 			indexes.suspects.remove(&p.sessionWork, signalKey, p.pairTimeouts, p.TryPairs)
 			indexes.infeasible.remove(&p.sessionWork, signalKey, nil, nil)
 			if p.canceled() {
-				return
+				return newlyObserved
 			}
 			indexes.covered.add(key, pair)
 			newlyObserved = append(newlyObserved, pair)
 		} else {
+			if p.global != nil {
+				continue
+			}
 			if len(indexes.covered.byIDs[signalKey]) > 0 ||
 				len(indexes.infeasible.byIDs[signalKey]) > 0 {
 				continue
@@ -213,7 +224,7 @@ func (p *CorpusGort) AddPair(feedPair []*feedback.GortPairInfo) {
 			found := false
 			for _, existing := range indexes.suspects.byIDs[signalKey] {
 				if p.canceled() {
-					return
+					return newlyObserved
 				}
 				found = true
 				if pair.Confidence > existing.Confidence {
@@ -224,7 +235,7 @@ func (p *CorpusGort) AddPair(feedPair []*feedback.GortPairInfo) {
 			}
 			if !found {
 				if p.canceled() {
-					return
+					return newlyObserved
 				}
 				indexes.suspects.add(key, pair)
 				suspectsChanged = true
@@ -232,19 +243,20 @@ func (p *CorpusGort) AddPair(feedPair []*feedback.GortPairInfo) {
 		}
 	}
 
-	if atomic.LoadUint32(p.phase) == 1 {
+	if p.global == nil && atomic.LoadUint32(p.phase) == 1 {
 		for _, pair := range newlyObserved {
 			if p.canceled() {
-				return
+				return newlyObserved
 			}
 			if p.inferFromAnchorIndexedLocked(indexes, pair) > 0 {
 				suspectsChanged = true
 			}
 		}
 	}
-	if (suspectsChanged || len(newlyObserved) > 0) && atomic.LoadUint32(p.phase) == 1 {
+	if p.global == nil && (suspectsChanged || len(newlyObserved) > 0) && atomic.LoadUint32(p.phase) == 1 {
 		p.RefillTryPairs()
 	}
+	return newlyObserved
 }
 
 // SnapshotCovered 返回当前已覆盖 goroutine 对的切片副本（持读锁，供外部安全读取）。
@@ -321,7 +333,7 @@ func (p *CorpusGort) AddGortEdges(edges []*feedback.GortEdge) int {
 			endpoints[child] = struct{}{}
 		}
 	}
-	if newEdges > 0 && atomic.LoadUint32(p.phase) == 1 {
+	if p.global == nil && newEdges > 0 && atomic.LoadUint32(p.phase) == 1 {
 		p.inferAfterEdgesLocked(endpoints)
 		p.RefillTryPairs()
 	}
@@ -351,6 +363,9 @@ func (p *CorpusGort) TryEndPreExec(maxRounds int) {
 		entryPairs = p.entry.count()
 	}
 	total := len(p.CoveredConPairs) + len(p.SusConPairs) + len(p.edgeHits) + spawnPairs + entryPairs
+	if p.global != nil {
+		total += len(p.global.traces) + len(p.global.overlapEvidence)
+	}
 
 	if total != p.prevPairTotal {
 		p.prevPairTotal = total
@@ -361,7 +376,9 @@ func (p *CorpusGort) TryEndPreExec(maxRounds int) {
 
 	if p.stableCount >= gortDefaultStableThreshold || int(round) >= maxRounds {
 		atomic.StoreUint32(p.phase, 1)
-		p.RefillTryPairs()
+		if p.global == nil {
+			p.RefillTryPairs()
+		}
 		fmt.Printf("[PRESTAGE] Pre-execution finished, total gort pairs: cover=%d, suspect=%d, topology_edges=%d, aftergo_pairs=%d, entry_groups=%d\n",
 			len(p.CoveredConPairs), len(p.SusConPairs), len(p.edgeHits), spawnPairs, entryPairs)
 	}

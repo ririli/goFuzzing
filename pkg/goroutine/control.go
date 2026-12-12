@@ -2,6 +2,7 @@ package goroutine
 
 import (
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -12,6 +13,9 @@ type barrierGate struct {
 	id1, id2 uint64        // 该 barrier 对应的两个 goroutine ID
 	arrived  int32         // 位图：1/2=各侧到达，3=覆盖，4=超时
 	release  chan struct{} // 计数到 2 时关闭
+	timedMu  sync.Mutex
+	started  time.Time
+	waited   time.Duration
 }
 
 type gateResult uint8
@@ -67,6 +71,37 @@ type gateArrival struct {
 	bit     int32
 	timer   *time.Timer
 	covered bool
+	timed   bool
+}
+
+// beginTarget enforces the deadline even when the first side is still
+// registering or waiting on another gate at the same hook.
+func (gate *barrierGate) beginTarget(bit int32, timeout, fallback time.Duration) gateArrival {
+	if timeout <= 0 {
+		return gate.begin(bit, fallback)
+	}
+	gate.timedMu.Lock()
+	defer gate.timedMu.Unlock()
+	state := atomic.LoadInt32(&gate.arrived)
+	now := time.Now()
+	switch {
+	case state >= 3 || state&bit != 0:
+		return gateArrival{}
+	case state == 0:
+		gate.started = now
+		atomic.StoreInt32(&gate.arrived, bit)
+		return gateArrival{gate: gate, bit: bit, timer: time.NewTimer(time.Until(now.Add(timeout))), timed: true}
+	}
+	gate.waited = now.Sub(gate.started)
+	covered := gate.waited < timeout
+	if covered {
+		atomic.StoreInt32(&gate.arrived, 3)
+	} else {
+		gate.waited = timeout
+		atomic.StoreInt32(&gate.arrived, 4)
+	}
+	close(gate.release)
+	return gateArrival{gate: gate, covered: covered, timed: true}
 }
 
 func (gate *barrierGate) begin(bit int32, timeout time.Duration) gateArrival {
@@ -97,6 +132,9 @@ func (a gateArrival) wait() gateResult {
 		return gatePending
 	}
 	defer a.timer.Stop()
+	if a.timed {
+		return a.waitTarget()
+	}
 	select {
 	case <-a.gate.release:
 	case <-a.timer.C:
@@ -106,6 +144,31 @@ func (a gateArrival) wait() gateResult {
 		}
 	}
 	return gatePending
+}
+
+func (a gateArrival) waitTarget() gateResult {
+	select {
+	case <-a.gate.release:
+	case deadline := <-a.timer.C:
+		a.gate.timedMu.Lock()
+		if atomic.LoadInt32(&a.gate.arrived) == a.bit {
+			a.gate.waited = deadline.Sub(a.gate.started)
+			atomic.StoreInt32(&a.gate.arrived, 4)
+			close(a.gate.release)
+		}
+		a.gate.timedMu.Unlock()
+	}
+	if atomic.LoadInt32(&a.gate.arrived) == 4 {
+		return gateTimeout
+	}
+	return gatePending
+}
+
+func (a gateArrival) waitMicros() int64 {
+	if !a.timed {
+		return 0
+	}
+	return a.gate.waited.Microseconds()
 }
 
 // isActive 判断goroutine是否处于活动调度状态

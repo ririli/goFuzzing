@@ -134,4 +134,5 @@ type EntryEvent struct {
 	Status        string      `json:"status"`
 	LeftInstance  int         `json:"left_instance,omitempty"`
 	RightInstance int         `json:"right_instance,omitempty"`
+	WaitMicros    int64       `json:"wait_us,omitempty"`
 }

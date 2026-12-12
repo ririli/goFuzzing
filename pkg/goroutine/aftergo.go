@@ -25,6 +25,7 @@ type spawnRun struct {
 
 type spawnControl struct {
 	target  aftergo.Target
+	timeout time.Duration
 	bound   atomic.Int64
 	childID atomic.Int64
 	gate    barrierGate
@@ -77,18 +78,25 @@ func parseSpawnInput() {
 	}
 	run := &spawnRun{trace: trace, timeout: cfg.BarrierTimeout}
 	seenSpawn := make(map[aftergo.Target]bool)
-	for _, target := range batch.Spawns {
-		if target.Valid() && !seenSpawn[target] {
+	for index, target := range batch.Spawns {
+		valid := target.Valid()
+		if batch.Global {
+			valid = target.ValidGlobal()
+		}
+		if valid && !seenSpawn[target] {
 			seenSpawn[target] = true
-			run.spawns = append(run.spawns, &spawnControl{target: target, gate: barrierGate{release: make(chan struct{})}})
+			run.spawns = append(run.spawns, &spawnControl{target: target,
+				timeout: aftergo.TargetWait(batch.SpawnWaitMS, index), gate: barrierGate{release: make(chan struct{})}})
 		}
 	}
 	seenEntry := make(map[aftergo.EntryTarget]bool)
-	for _, target := range batch.Entries {
+	for index, target := range batch.Entries {
 		target = aftergo.NewEntryTarget(target.Left, target.Right)
-		if target.Valid() && !seenEntry[target] {
+		if target.Valid() && (!batch.Global || !target.AncestorPair()) &&
+			!seenEntry[target] {
 			seenEntry[target] = true
-			run.entries = append(run.entries, &entryControl{target: target, gate: barrierGate{release: make(chan struct{})}})
+			run.entries = append(run.entries, &entryControl{target: target,
+				timeout: aftergo.TargetWait(batch.EntryWaitMS, index), gate: barrierGate{release: make(chan struct{})}})
 		}
 	}
 	activeSpawnRun.CompareAndSwap(nil, run)
@@ -226,7 +234,7 @@ func AfterGo(launch Spawn) {
 }
 
 func (c *spawnControl) begin(side int32, instance int, timeout time.Duration) func() {
-	arrival := c.gate.begin(side, timeout)
+	arrival := c.gate.beginTarget(side, c.timeout, timeout)
 	return func() {
 		event := aftergo.Event{Target: c.target}
 		switch arrival.wait() {
@@ -244,6 +252,7 @@ func (c *spawnControl) begin(side int32, instance int, timeout time.Duration) fu
 		default:
 			return
 		}
+		event.WaitMicros = arrival.waitMicros()
 		aftergo.Write(os.Stdout, aftergo.EventLine, event)
 	}
 }
@@ -271,4 +280,5 @@ func printSpawnTraces() {
 		}
 		return true
 	})
+	fmt.Fprintln(os.Stderr, aftergo.TraceReadyLine)
 }

@@ -85,6 +85,22 @@ func newInstanceTree(ctx context.Context, edges []aftergo.EntryEdge, traces []af
 		}
 		complete(path, edge.Child)
 	}
+	// A test root may report a launch before any of its children enter.
+	// Its own trace can identify it if no entry edge already claimed its identity.
+	for _, trace := range traces {
+		if tree.canceled() {
+			return tree
+		}
+		if trace.Instance <= 0 || trace.Owner != 0 || trace.Path.Parent() != "" || !trace.Path.Valid() {
+			continue
+		}
+		_, pathClaimed := byPath[trace.Path]
+		_, idClaimed := byID[trace.Instance]
+		if !pathClaimed && !idClaimed {
+			claim(trace.Path, trace.Instance)
+			tree.instances[trace.Path] = trace.Instance
+		}
+	}
 	for _, paths := range tree.children {
 		if !tree.sort(paths, func(i, j int) bool {
 			left, right := tree.edges[paths[i]], tree.edges[paths[j]]

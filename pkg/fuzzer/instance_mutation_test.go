@@ -204,8 +204,8 @@ func TestCandidateTwoMonitorProcess(t *testing.T) {
 	}
 	cfg := DefaultConfig()
 	cfg.Bin, cfg.Fn = exe, "TestCandidateTwoChildProcess"
-	cfg.MaxWorker, cfg.MaxPreExecRound = 1, 1
-	cfg.MaxExecution, cfg.MaxFuzzTime = 12, 12
+	cfg.MaxWorker, cfg.MaxPreExecRound = 3, 2
+	cfg.MaxExecution, cfg.MaxFuzzTime = 20, 12
 	if failed, _ := new(Monitor).Start(cfg, nil); failed {
 		t.Fatal("unexpected finding")
 	}
@@ -244,11 +244,12 @@ func TestCandidateTwoMonitorDispatch(t *testing.T) {
 			entryCovered = true
 		}
 		if strings.HasPrefix(line, "[AFTERGO_RESULT]") && strings.Contains(line, derived.String()) {
-			afterCovered = entryCovered
+			afterCovered = true
 		}
 	}
-	if !afterCovered || !strings.Contains(string(output), "aftergo_pairs=0") {
-		t.Fatalf("expected pre-execution, entry coverage, then descendant AfterGo coverage:\n%s", output)
+	if !afterCovered || !entryCovered || !strings.Contains(string(output), "[GLOBAL_PRESTAGE] witnesses=1 overlap_evidence=1") ||
+		!strings.Contains(string(output), "batch_id=1 capacity=1 actual=1 input={\"entries\":["+anchor.String()+"]") {
+		t.Fatalf("expected the overlapping entry to dispatch first, and both target kinds to cover:\n%s", output)
 	}
 	for _, row := range report.Rows {
 		if row.Rule == "all" && row.Anchor == "all" && row.Hit > 0 && report.PreExecOverlaps == 1 {
