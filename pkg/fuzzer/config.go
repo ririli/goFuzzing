@@ -69,6 +69,10 @@ type Config struct {
 	// same candidate pool. RandomSeed fixes the draw order for replay.
 	RandomSelect bool
 	RandomSeed   int64
+	// CoverageCheckpoint enables exhaustive first dispatch after the main G
+	// search. ResumeCoverage loads the frozen universe from that path.
+	CoverageCheckpoint string
+	ResumeCoverage     bool
 
 	TimeOut         int
 	RecoverTimeOut  int

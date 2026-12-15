@@ -2,6 +2,8 @@ package fuzzer
 
 import (
 	"testing"
+
+	"toolkit/internal/oporder"
 	"toolkit/pkg/feedback"
 )
 
@@ -29,14 +31,18 @@ func TestDelayedPairFeedbackSurvivesRefill(t *testing.T) {
 func TestOpSuccessWinsOverTimeoutAndCountsProgress(t *testing.T) {
 	phase := uint32(1)
 	c := NewCorpusOp(&phase)
+	c.generated = true
 	pair := &feedback.OpPair{Op1: &feedback.OpInfo{OpId: 1}, Op2: &feedback.OpInfo{OpId: 2}}
 	key := opPairKey(pair)
 	c.SusConPairs[key] = pair
-	c.pairTimeouts[key] = opMaxTimeouts - 1
-	got := c.ApplySignals([]*feedback.CoverageSignal{
-		{PreID: 1, NextID: 2, Kind: feedback.SignalOpTimeout},
-		{PreID: 1, NextID: 2, Kind: feedback.SignalOpCovered, Success: true},
-	})
+	c.pairTimeouts[opSitePair(pair)] = opMaxTimeouts - 1
+	input := c.Get()
+	target := input.Targets[0]
+	run := opResultRun(input,
+		oporder.Result{Target: target, Status: oporder.Timeout, WaitMicros: target.Wait().Microseconds()},
+		oporder.Result{Target: target, Status: oporder.Covered},
+	)
+	got := c.applyRun(&run, 1, t.Name())
 	if got != 1 || len(c.InfeasiblePairs) != 0 || len(c.CoveredConPairs) != 1 {
 		t.Fatalf("coverage lost to timeout: progress=%d", got)
 	}

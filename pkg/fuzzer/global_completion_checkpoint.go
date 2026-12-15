@@ -1,0 +1,157 @@
+package fuzzer
+
+import (
+	"encoding/gob"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"toolkit/internal/aftergo"
+)
+
+const completionCheckpointVersion = 1
+
+type checkpointPoint struct {
+	Path aftergo.Path
+	Site uint64
+	Seq  int
+}
+
+func savePoint(point instancePoint) checkpointPoint {
+	return checkpointPoint{point.path, point.site, point.seq}
+}
+
+func (point checkpointPoint) restore() instancePoint {
+	return instancePoint{point.Path, point.Site, point.Seq}
+}
+
+func checkpointPoints(points []instancePoint) []checkpointPoint {
+	result := make([]checkpointPoint, len(points))
+	for i, point := range points {
+		result[i] = savePoint(point)
+	}
+	return result
+}
+
+func restorePoints(points []checkpointPoint) []instancePoint {
+	result := make([]instancePoint, len(points))
+	for i, point := range points {
+		result[i] = point.restore()
+	}
+	return result
+}
+
+type checkpointPair struct {
+	First, Second checkpointPoint
+}
+
+type checkpointProduct struct {
+	Left, Right []checkpointPoint
+	Triangular  bool
+	Row, Column int
+}
+
+type completionCheckpoint struct {
+	Version                          int
+	MainReason                       string
+	MainRuns                         int32
+	MainHits, MainSent               int
+	Runs, Started, Hits              int
+	Timeouts, Unmatched, Interrupted int
+	Elapsed                          time.Duration
+	Witnesses                        map[[32]byte]bool
+	Seen                             map[checkpointPair]bool
+	Products                         []checkpointProduct
+	Complete                         bool
+}
+
+func (c *globalCompletion) save(path string) error {
+	state := completionCheckpoint{
+		Version: completionCheckpointVersion, MainReason: c.mainReason, MainRuns: c.mainRuns,
+		MainHits: c.mainHits, MainSent: c.mainSent, Runs: c.runs, Started: c.started, Hits: c.hits,
+		Timeouts: c.timeouts, Unmatched: c.unmatched, Interrupted: c.interrupted, Witnesses: c.witnesses,
+		Elapsed:  c.elapsed,
+		Complete: c.exhausted(),
+	}
+	if !state.Complete {
+		state.Seen = make(map[checkpointPair]bool, len(c.seen))
+		for pair, started := range c.seen {
+			state.Seen[checkpointPair{savePoint(pair.first), savePoint(pair.second)}] = started
+		}
+		for _, product := range c.products {
+			// A triangular product reuses its left slice.
+			left := checkpointPoints(product.left)
+			var right []checkpointPoint
+			if !product.triangular {
+				right = checkpointPoints(product.right)
+			}
+			state.Products = append(state.Products, checkpointProduct{left, right, product.triangular, product.row, product.column})
+		}
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".coverage-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	writeErr := gob.NewEncoder(tmp).Encode(state)
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+func loadGlobalCompletion(path string) (*globalCompletion, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	var state completionCheckpoint
+	if err := gob.NewDecoder(file).Decode(&state); err != nil {
+		return nil, err
+	}
+	if state.Version != completionCheckpointVersion {
+		return nil, fmt.Errorf("unsupported coverage checkpoint version %d", state.Version)
+	}
+	c := &globalCompletion{
+		mainReason: state.MainReason, mainRuns: state.MainRuns, mainHits: state.MainHits, mainSent: state.MainSent,
+		runs: state.Runs, started: state.Started, hits: state.Hits, timeouts: state.Timeouts, unmatched: state.Unmatched,
+		interrupted: state.Interrupted, elapsed: state.Elapsed, witnesses: state.Witnesses,
+		seen: make(map[instancePair]bool, len(state.Seen)),
+	}
+	if c.witnesses == nil {
+		c.witnesses = make(map[[32]byte]bool)
+	}
+	for key, started := range state.Seen {
+		pair := instancePair{key.First.restore(), key.Second.restore()}
+		c.seen[pair] = started
+		if !started {
+			c.queue = append(c.queue, pair)
+		}
+	}
+	sortCoverageQueue(c.queue)
+	for _, product := range state.Products {
+		left := restorePoints(product.Left)
+		right := left
+		if !product.Triangular {
+			right = restorePoints(product.Right)
+		}
+		if product.Row < 0 || product.Column < 0 || product.Row > len(left) || product.Column > len(right) {
+			return nil, fmt.Errorf("invalid coverage checkpoint cursor")
+		}
+		c.products = append(c.products, instanceProduct{left, right, product.Triangular, product.Row, product.Column})
+	}
+	if state.Complete != c.exhausted() {
+		return nil, fmt.Errorf("invalid coverage checkpoint completion status")
+	}
+	return c, nil
+}

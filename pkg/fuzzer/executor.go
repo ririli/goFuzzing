@@ -14,6 +14,7 @@ import (
 	"time"
 	"toolkit/internal/aftergo"
 	"toolkit/internal/inference"
+	"toolkit/internal/oporder"
 	"toolkit/pkg/feedback"
 	"toolkit/pkg/testgroup"
 )
@@ -134,14 +135,16 @@ func (e *Executor) RunContext(parent context.Context, in Input) Output {
 	} else {
 		strPair = "Input="
 	}
-	var strOpPair string
-	if in.tryOpPair == nil {
-		strOpPair = "InputOp="
-	} else {
-		strOpPair = "InputOp=" + in.tryOpPair.ToString()
+	strOpPair, opWaits := "InputOp=", ""
+	if repeat == "" && in.tryOpPair != nil {
+		if len(in.tryOpPair.Targets) > 0 {
+			opWaits = oporder.Encode(in.tryOpPair.Targets)
+		} else {
+			strOpPair += in.tryOpPair.ToString()
+		}
 	}
 	if repeat != "" {
-		strPair, strOpPair = "Input=", "InputOp="
+		strPair = "Input="
 	}
 	instancePairs, spawnTrace := "", "0"
 	if repeat == "" {
@@ -157,6 +160,7 @@ func (e *Executor) RunContext(parent context.Context, in Input) Output {
 		groupCheck = "1"
 	}
 	command.Env = append(os.Environ(), strPair, strOpPair,
+		oporder.InputEnv+"="+opWaits,
 		aftergo.BatchEnv+"="+instancePairs, aftergo.InputEnv+"=", aftergo.EntryInputEnv+"=", aftergo.TraceEnv+"="+spawnTrace,
 		inference.EnvDisabled+"="+in.disabledRules.String(),
 		testgroup.EnvMembers+"="+in.groupMembers, testgroup.EnvCheck+"="+groupCheck, testgroup.EnvRepeat+"="+repeat)

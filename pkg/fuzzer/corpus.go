@@ -89,12 +89,8 @@ func (pi *PairInput) description() string {
 	return sites + pi.Batch.String()
 }
 
-// toGortPairs 将 []ConcurrencyPair 转换为 []*GortPairInfo。
+// toGortPairsContext 将 []ConcurrencyPair 转换为 []*GortPairInfo。
 // 非 GortPairInfo 的配对会被忽略。由 CorpusGort 使用。
-func toGortPairs(pairs []feedback.ConcurrencyPair) []*feedback.GortPairInfo {
-	return toGortPairsContext(nil, pairs)
-}
-
 func toGortPairsContext(ctx context.Context, pairs []feedback.ConcurrencyPair) []*feedback.GortPairInfo {
 	work := sessionWork{ctx: ctx}
 	if len(pairs) == 0 {
@@ -112,12 +108,8 @@ func toGortPairsContext(ctx context.Context, pairs []feedback.ConcurrencyPair) [
 	return result
 }
 
-// toFuncPairs 将 []ConcurrencyPair 转换为 []*SuspiciousPairInfo。
+// toFuncPairsContext 将 []ConcurrencyPair 转换为 []*SuspiciousPairInfo。
 // 非 SuspiciousPairInfo 的配对会被忽略。由 CorpusFunc 使用。
-func toFuncPairs(pairs []feedback.ConcurrencyPair) []*feedback.SuspiciousPairInfo {
-	return toFuncPairsContext(nil, pairs)
-}
-
 func toFuncPairsContext(ctx context.Context, pairs []feedback.ConcurrencyPair) []*feedback.SuspiciousPairInfo {
 	work := sessionWork{ctx: ctx}
 	if len(pairs) == 0 {
@@ -135,11 +127,7 @@ func toFuncPairsContext(ctx context.Context, pairs []feedback.ConcurrencyPair) [
 	return result
 }
 
-// gortToConcurrencyPairs 将 []*GortPairInfo 转换为 []ConcurrencyPair。
-func gortToConcurrencyPairs(gortPairs []*feedback.GortPairInfo) []feedback.ConcurrencyPair {
-	return gortToConcurrencyPairsContext(nil, gortPairs)
-}
-
+// gortToConcurrencyPairsContext 将 []*GortPairInfo 转换为 []ConcurrencyPair。
 func gortToConcurrencyPairsContext(ctx context.Context, gortPairs []*feedback.GortPairInfo) []feedback.ConcurrencyPair {
 	work := sessionWork{ctx: ctx}
 	result := make([]feedback.ConcurrencyPair, len(gortPairs))
@@ -152,11 +140,7 @@ func gortToConcurrencyPairsContext(ctx context.Context, gortPairs []*feedback.Go
 	return result
 }
 
-// funcToConcurrencyPairs 将 []*SuspiciousPairInfo 转换为 []ConcurrencyPair。
-func funcToConcurrencyPairs(funcPairs []*feedback.SuspiciousPairInfo) []feedback.ConcurrencyPair {
-	return funcToConcurrencyPairsContext(nil, funcPairs)
-}
-
+// funcToConcurrencyPairsContext 将 []*SuspiciousPairInfo 转换为 []ConcurrencyPair。
 func funcToConcurrencyPairsContext(ctx context.Context, funcPairs []*feedback.SuspiciousPairInfo) []feedback.ConcurrencyPair {
 	work := sessionWork{ctx: ctx}
 	result := make([]feedback.ConcurrencyPair, len(funcPairs))

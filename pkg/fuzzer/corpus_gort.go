@@ -428,10 +428,6 @@ func gortPairWeight(confidence float64, attempts uint64, timeouts int) float64 {
 	return confidence*10 - float64(timeouts)*2 - float64(attempts)*0.25
 }
 
-func hasGortSignalPair(pairs map[string]*feedback.GortPairInfo, signalKey string) bool {
-	return (&CorpusGort{}).hasSignalPair(pairs, signalKey)
-}
-
 func (p *CorpusGort) hasSignalPair(pairs map[string]*feedback.GortPairInfo, signalKey string) bool {
 	for _, pair := range pairs {
 		if p.canceled() {
@@ -442,15 +438,6 @@ func (p *CorpusGort) hasSignalPair(pairs map[string]*feedback.GortPairInfo, sign
 		}
 	}
 	return false
-}
-
-func removeGortSignalPairs(
-	pairs map[string]*feedback.GortPairInfo,
-	signalKey string,
-	timeouts map[string]int,
-	tryPairs map[string]*feedback.GortPairInfo,
-) {
-	(&CorpusGort{}).removeSignalPairs(pairs, signalKey, timeouts, tryPairs)
 }
 
 func (p *CorpusGort) removeSignalPairs(
@@ -481,14 +468,6 @@ func (p *CorpusGort) removeSignalPairs(
 // 使其调用位置键保持稳定。
 func (p *CorpusGort) indexPairsLocked() (*pairIndexes[*feedback.GortPairInfo], bool) {
 	return newPairIndexes(&p.sessionWork, p.CoveredConPairs, p.SusConPairs, p.InfeasiblePairs)
-}
-
-func (p *CorpusGort) addInferredPairLocked(gid1, gid2 uint64, confidence float64, sourceType string) bool {
-	indexes, ok := p.indexPairsLocked()
-	if !ok {
-		return false
-	}
-	return p.addInferredPairIndexedLocked(indexes, gid1, gid2, confidence, sourceType)
 }
 
 func (p *CorpusGort) addInferredPairIndexedLocked(indexes *pairIndexes[*feedback.GortPairInfo], gid1, gid2 uint64, confidence float64, sourceType string) bool {
@@ -601,21 +580,6 @@ func (p *CorpusGort) inferFromAnchorIndexedLocked(indexes *pairIndexes[*feedback
 
 	inferSide(anchor.Gid1, anchor.Gid2)
 	inferSide(anchor.Gid2, anchor.Gid1)
-	return changed
-}
-
-func (p *CorpusGort) inferFromAllCoveredLocked() int {
-	indexes, ok := p.indexPairsLocked()
-	if !ok {
-		return 0
-	}
-	changed := 0
-	for _, pair := range p.CoveredConPairs {
-		if p.canceled() {
-			return 0
-		}
-		changed += p.inferFromAnchorIndexedLocked(indexes, pair)
-	}
 	return changed
 }
 

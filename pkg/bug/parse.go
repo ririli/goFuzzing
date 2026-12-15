@@ -75,10 +75,6 @@ func ParseContext(ctx context.Context, stdout, stderr string) []Event {
 	return events
 }
 
-func parseStream(stream string) []Event {
-	return parseStreamContext(context.Background(), stream)
-}
-
 func parseStreamContext(ctx context.Context, stream string) []Event {
 	if ctx.Err() != nil {
 		return nil
@@ -92,10 +88,6 @@ func parseStreamContext(ctx context.Context, stream string) []Event {
 	events = append(events, parseRaceEventsContext(ctx, lines)...)
 	events = append(events, parseCrashEventsContext(ctx, lines)...)
 	return events
-}
-
-func parseRaceEvents(lines []string) []Event {
-	return parseRaceEventsContext(context.Background(), lines)
 }
 
 func parseRaceEventsContext(ctx context.Context, lines []string) []Event {
@@ -134,10 +126,6 @@ func parseRaceEventsContext(ctx context.Context, lines []string) []Event {
 	return events
 }
 
-func newRaceEvent(block []string) Event {
-	return newRaceEventContext(context.Background(), block)
-}
-
 func newRaceEventContext(ctx context.Context, block []string) Event {
 	accesses := parseRaceAccessesContext(ctx, block)
 	if ctx.Err() != nil {
@@ -171,10 +159,6 @@ func newRaceEventContext(ctx context.Context, block []string) Event {
 	}
 }
 
-func parseRaceAccesses(block []string) []raceAccess {
-	return parseRaceAccessesContext(context.Background(), block)
-}
-
 func parseRaceAccessesContext(ctx context.Context, block []string) []raceAccess {
 	var accesses []raceAccess
 	for i := 0; i < len(block); i++ {
@@ -206,10 +190,6 @@ func parseRaceAccessesContext(ctx context.Context, block []string) []raceAccess 
 		}
 	}
 	return accesses
-}
-
-func parseCrashEvents(lines []string) []Event {
-	return parseCrashEventsContext(context.Background(), lines)
 }
 
 func parseCrashEventsContext(ctx context.Context, lines []string) []Event {
@@ -329,17 +309,9 @@ func classifyCrash(headerKind Kind, message string) Kind {
 	return headerKind
 }
 
-func firstCrashApplicationFrame(lines []string, start int, message string) (stackFrame, bool) {
-	return firstCrashApplicationFrameContext(context.Background(), lines, start, message)
-}
-
 func firstCrashApplicationFrameContext(ctx context.Context, lines []string, start int, message string) (stackFrame, bool) {
 	end := crashReportEndContext(ctx, lines, start, message)
 	return firstApplicationFrameContext(ctx, lines, start, end)
-}
-
-func crashReportEnd(lines []string, start int, message string) int {
-	return crashReportEndContext(context.Background(), lines, start, message)
 }
 
 func crashReportEndContext(ctx context.Context, lines []string, start int, message string) int {
@@ -357,10 +329,6 @@ func crashReportEndContext(ctx context.Context, lines []string, start int, messa
 		}
 	}
 	return len(lines)
-}
-
-func firstApplicationFrame(lines []string, start, end int) (stackFrame, bool) {
-	return firstApplicationFrameContext(context.Background(), lines, start, end)
 }
 
 func firstApplicationFrameContext(ctx context.Context, lines []string, start, end int) (stackFrame, bool) {
@@ -441,10 +409,6 @@ func isApplicationFrame(frame stackFrame) bool {
 		}
 	}
 	return true
-}
-
-func normalizeDynamicText(text string) string {
-	return normalizeDynamicTextContext(context.Background(), text)
 }
 
 func normalizeDynamicTextContext(ctx context.Context, text string) string {

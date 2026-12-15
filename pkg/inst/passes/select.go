@@ -4,10 +4,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	"io/ioutil"
-	"log"
 	"toolkit/pkg/inst"
-	"toolkit/pkg/utils/gofmt"
 
 	"golang.org/x/tools/go/ast/astutil"
 )
@@ -21,22 +18,7 @@ type SelectPass struct {
 }
 
 func RunSelectPass(in, out string) error {
-	p := SelectPass{}
-	iCtx, err := inst.NewInstContext(in)
-	if err != nil {
-		log.Fatalf("Analysis source code failed %v", err)
-	}
-	p.Before(iCtx)
-	iCtx.AstFile = astutil.Apply(iCtx.AstFile, p.GetPreApply(iCtx), p.GetPostApply(iCtx)).(*ast.File)
-	p.After(iCtx)
-	inst.DumpAstFile(iCtx.FS, iCtx.AstFile, out)
-	if gofmt.HasSyntaxError(out) {
-		err = ioutil.WriteFile(out, iCtx.OriginalContent, 0777)
-		if err != nil {
-			log.Panicf("failed to recover file '%s'", out)
-		}
-	}
-	return nil
+	return runFilePass(&SelectPass{}, in, out)
 }
 
 func (p *SelectPass) Before(iCtx *inst.InstContext) {
@@ -59,10 +41,7 @@ func (p *SelectPass) GetPostApply(iCtx *inst.InstContext) func(*astutil.Cursor) 
 
 func (p *SelectPass) GetPreApply(iCtx *inst.InstContext) func(*astutil.Cursor) bool {
 	return func(c *astutil.Cursor) bool {
-		defer func() {
-			if r := recover(); r != nil {
-			}
-		}()
+		defer recoverInsertionPanic()
 
 		switch concrete := c.Node().(type) {
 

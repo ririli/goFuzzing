@@ -48,7 +48,7 @@ func (a *GranularityAdapter) ParseEdgesContext(ctx context.Context, stderr strin
 
 // NewCorpus 创建与该 adapter 模式匹配的 PairCorpus 实现。
 func (a *GranularityAdapter) NewCorpus(phase *uint32) PairCorpus {
-	return a.NewCorpusContext(nil, phase)
+	return a.NewCorpusContext(context.Background(), phase)
 }
 
 // NewCorpusContext 在启动 worker 前将会话取消信号绑定到对应语料库。

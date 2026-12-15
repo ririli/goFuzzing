@@ -89,11 +89,11 @@ type overlapEvidenceKey struct {
 	sites pairIDs
 }
 
-func (s *globalSearch) observe(tree instanceTree, pairs []feedback.ConcurrencyPair, natural bool) bool {
-	if len(tree.edges) == 0 || s.canceled() {
-		return false
+func instanceWitness(tree instanceTree) (fingerprint [sha256.Size]byte, entries, hooks []instancePoint) {
+	if len(tree.edges) == 0 || tree.canceled() {
+		return fingerprint, nil, nil
 	}
-	entries := make([]instancePoint, 0, len(tree.edges))
+	entries = make([]instancePoint, 0, len(tree.edges))
 	for path := range tree.edges {
 		entries = append(entries, instancePoint{path: path})
 	}
@@ -101,42 +101,49 @@ func (s *globalSearch) observe(tree instanceTree, pairs []feedback.ConcurrencyPa
 	for path := range tree.launches {
 		owners = append(owners, path)
 	}
-	if !s.sort(entries, func(i, j int) bool { return entries[i].path < entries[j].path }) ||
-		!s.sort(owners, func(i, j int) bool { return owners[i] < owners[j] }) {
-		return false
+	if !tree.sort(entries, func(i, j int) bool { return entries[i].path < entries[j].path }) ||
+		!tree.sort(owners, func(i, j int) bool { return owners[i] < owners[j] }) {
+		return fingerprint, nil, nil
 	}
 	hasher := sha256.New()
 	for _, entry := range entries {
-		if s.canceled() {
-			return false
+		if tree.canceled() {
+			return fingerprint, nil, nil
 		}
 		fmt.Fprintf(hasher, "%s\n", entry.path)
 	}
-	var hooks []instancePoint
 	for _, owner := range owners {
-		var previous instancePoint
 		for index, site := range tree.launches[owner] {
-			if s.canceled() {
-				return false
+			if tree.canceled() {
+				return fingerprint, nil, nil
 			}
 			if site == 0 {
-				previous = instancePoint{}
 				continue
 			}
 			point := instancePoint{path: owner, site: site, seq: index + 1}
 			hooks = append(hooks, point)
 			fmt.Fprintf(hasher, "%s %d %d\n", owner, site, point.seq)
-			if previous.seq != 0 {
+		}
+	}
+	copy(fingerprint[:], hasher.Sum(nil))
+	return fingerprint, entries, hooks
+}
+
+func (s *globalSearch) observe(tree instanceTree, pairs []feedback.ConcurrencyPair, natural bool) bool {
+	fingerprint, entries, hooks := instanceWitness(tree)
+	if len(entries) == 0 || s.canceled() {
+		return false
+	}
+	changed := !s.traces[fingerprint]
+	if changed {
+		s.traces[fingerprint] = true
+		var previous instancePoint
+		for _, point := range hooks {
+			if previous.path == point.path && previous.seq+1 == point.seq {
 				s.hookNeighbors[[2]instancePoint{previous, point}] = true
 			}
 			previous = point
 		}
-	}
-	var fingerprint [sha256.Size]byte
-	copy(fingerprint[:], hasher.Sum(nil))
-	changed := !s.traces[fingerprint]
-	if changed {
-		s.traces[fingerprint] = true
 		s.products[structuralEntries] = append(s.products[structuralEntries],
 			instanceProduct{left: entries, right: entries, triangular: true})
 		if len(hooks) > 0 {

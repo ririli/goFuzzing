@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	_ "net/http/pprof"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,14 +20,20 @@ var (
 )
 
 type Monitor struct {
-	etimes         int32
-	max            int32
-	doinit         uint32
-	bugs           *bug.Set
-	groupCompleted int
-	groupExecuted  int
-	groupFailed    int
+	etimes          int32
+	max             int32
+	doinit          uint32
+	bugs            *bug.Set
+	groupCompleted  int
+	groupExecuted   int
+	groupFailed     int
+	coverageErr     error
+	coverageResumed bool
 }
+
+func (m *Monitor) CoverageError() error { return m.coverageErr }
+
+func (m *Monitor) CoverageResumed() bool { return m.coverageResumed }
 
 // GroupStatus distinguishes an unobserved group from an oracle-clean run.
 func (m *Monitor) GroupStatus() string {
@@ -43,19 +50,20 @@ func (m *Monitor) GroupStatus() string {
 }
 
 type RunContext struct {
-	In           Input
-	Out          Output
-	groupStatus  string
-	groupDetails string
-	replay       bug.ReplayProgress
-	spawnResults []aftergo.Event
-	entryResults []aftergo.EntryEvent
-	preExec      bool
-	signalsRead  bool
-	pairSignals  []*feedback.CoverageSignal
-	opSignals    []*feedback.CoverageSignal
-	globalBatch  *globalBatch
-	outcome      executionOutcome
+	In              Input
+	Out             Output
+	groupStatus     string
+	groupDetails    string
+	replay          bug.ReplayProgress
+	spawnResults    []aftergo.Event
+	entryResults    []aftergo.EntryEvent
+	preExec         bool
+	signalsRead     bool
+	pairSignals     []*feedback.CoverageSignal
+	opSignals       []*feedback.CoverageSignal
+	globalBatch     *globalBatch
+	completionPairs []instancePair
+	outcome         executionOutcome
 }
 
 var workerID uint32
@@ -139,6 +147,9 @@ func analyzeRunContext(session context.Context, ctx RunContext, executionID uint
 	}
 	if hasInput {
 		evidence.Associated = matchesCoveredInputContext(session, ctx.In, pairSignals, opSignals)
+	}
+	if len(ctx.completionPairs) > 0 {
+		evidence.Mode = "coverage_completion"
 	}
 	if ctx.In.tryOpPair != nil {
 		evidence.OpInput = ctx.In.tryOpPair.ToString()
@@ -236,10 +247,6 @@ func (run *RunContext) readInstanceResults(outcome executionOutcome) {
 			}
 		})
 	}
-}
-
-func coveredPairs(signals []*feedback.CoverageSignal) []bug.Pair {
-	return coveredPairsContext(context.Background(), signals)
 }
 
 func coveredPairsContext(session context.Context, signals []*feedback.CoverageSignal) []bug.Pair {
@@ -409,6 +416,8 @@ func logBugFindingsContext(session context.Context, logCh chan<- string, wid uin
 func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	startTime := time.Now()
 	m.groupCompleted, m.groupExecuted, m.groupFailed = 0, 0, 0
+	m.coverageErr = nil
+	m.coverageResumed = false
 	var attempts atomic.Uint64
 	var counts executionCounts
 	defer func() {
@@ -422,6 +431,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	debug := cfg.LogLevel == "debug"
 	info := debug || cfg.LogLevel == "info"
 	session, stop := newFuzzSession(startTime, cfg.MaxFuzzTime)
+	defer stop()
 	work := sessionWork{ctx: session}
 	replay := cfg.GroupRepeat > 1
 	// 根据颗粒度创建 adapter 与 PairCorpus（统一入口，避免多处模式分支）
@@ -440,6 +450,9 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		coverage = newPairCoverage()
 		corpusOp = NewCorpusOp(&cfg.Phase)
 		corpusOp.setContext(session)
+		if !cfg.UseMutate {
+			corpusOp.selectNum = 1
+		}
 		gort, _ = pairCorpus.(*CorpusGort)
 		if gort != nil {
 			gort.coverage = coverage
@@ -478,11 +491,153 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		}
 		logPairCoverage("[PAIR_COVERAGE_BEGIN]", coverageSession)
 	}
-	ch := make(chan RunContext)
+	completeCoverage := global != nil && cfg.CoverageCheckpoint != ""
+	var completion *globalCompletion
+	var completionStart time.Time
+	var mainStop string
+	var mainTrace, mainClosed bool
+	var activeMain *RunContext
+	var mainStarted map[instancePair]bool
+	if completeCoverage {
+		mainStarted = make(map[instancePair]bool)
+		if cfg.ResumeCoverage {
+			var err error
+			completion, err = loadGlobalCompletion(cfg.CoverageCheckpoint)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				m.coverageErr = fmt.Errorf("read coverage checkpoint for %s: %w", cfg.Fn, err)
+				return monitorResult(m.bugs)
+			}
+			if completion != nil {
+				m.coverageResumed = true
+				atomic.StoreInt32(&m.etimes, completion.mainRuns)
+				if completion.exhausted() {
+					completion.logSummary(wid, cfg.Fn, "complete", "already_complete")
+					return monitorResult(m.bugs)
+				}
+				fmt.Printf("[GLOBAL_COMPLETION_RESUME] session=%d test=%q\n", wid, cfg.Fn)
+				completionStart = time.Now()
+			}
+		}
+	}
+	var jobs chan RunContext
+	var resultBuffer int
+	if cfg.MaxWorker <= 0 {
+		cfg.MaxWorker = DefaultConfig().MaxWorker
+	}
+	if global != nil {
+		jobs = make(chan RunContext, cfg.MaxWorker)
+	}
+	if completeCoverage {
+		resultBuffer = cfg.MaxWorker
+	}
+	ch := make(chan RunContext, resultBuffer)
 	var workers sync.WaitGroup
+	recordMainStart := func(run *RunContext) {
+		if completeCoverage && run.Out.started && run.globalBatch != nil {
+			for _, assignment := range run.globalBatch.assignments {
+				mainStarted[assignment.target.pair] = true
+			}
+		}
+	}
+	recordCompletion := func(run RunContext) {
+		completion.record(run)
+		if !run.Out.started && session.Err() == nil && m.coverageErr == nil {
+			m.coverageErr = fmt.Errorf("start coverage execution for %s: %w", cfg.Fn, run.Out.Err)
+		}
+		if traceReady(run.Out.Trace) {
+			fingerprint, entries, hooks := instanceWitness(readInstanceTree(context.Background(), run.Out.Trace))
+			if _, observed := completion.witnesses[fingerprint]; len(entries) > 0 && !observed {
+				completion.witnesses[fingerprint] = false
+				aftergo.Write(os.Stdout, "[GLOBAL_COMPLETION_WITNESS] ", struct {
+					Session uint32
+					Test    string
+					Entries []checkpointPoint
+					Hooks   []checkpointPoint
+				}{wid, cfg.Fn, checkpointPoints(entries), checkpointPoints(hooks)})
+			}
+		}
+	}
+	freezeCompletion := func() {
+		mainClosed = true
+		fmt.Printf("[GLOBAL_MAIN_END] session=%d test=%q reason=%s executions=%d unique_covered=%d first_dispatches=%d\n",
+			wid, cfg.Fn, mainStop, m.etimes, global.uniqueCovered, len(mainStarted))
+		if mainTrace {
+			completion = freezeGlobalCompletion(global, mainStarted, mainStop, m.etimes)
+		}
+	}
 	defer func() {
+		deadlineReached := shouldStopByFuzzTime(startTime, cfg.MaxFuzzTime)
 		stop()
+		if completeCoverage {
+			close(jobs)
+		}
 		workers.Wait()
+		if completeCoverage {
+			finishMainRun := func(run *RunContext) {
+				recordMainStart(run)
+				if traceReady(run.Out.Trace) {
+					mainTrace = true
+					// The last in-flight results can arrive after the session
+					// deadline. Preserve their already-produced topology.
+					ctx := global.ctx
+					global.ctx = context.Background()
+					global.observe(readInstanceTree(global.ctx, run.Out.Trace), nil, false)
+					global.ctx = ctx
+				}
+				global.apply(run, false, wid, cfg.Fn, uint64(m.etimes))
+			}
+			if activeMain != nil {
+				finishMainRun(activeMain)
+			}
+			for len(ch) > 0 {
+				run := <-ch
+				if len(run.completionPairs) == 0 {
+					atomic.AddInt32(&m.etimes, 1)
+					finishMainRun(&run)
+				} else {
+					recordCompletion(run)
+				}
+			}
+			if completion == nil && !mainClosed {
+				if mainStop == "" {
+					mainStop = "max_fuzz_time"
+				}
+				freezeCompletion()
+			} else if completion != nil {
+				// Jobs still queued at cancellation never reached a worker.
+				for run := range jobs {
+					completion.queue = append(completion.queue, run.completionPairs...)
+				}
+			}
+			switch {
+			case completion == nil:
+				m.coverageErr = fmt.Errorf("%s: no valid instance trace for coverage completion", cfg.Fn)
+				fmt.Printf("[GLOBAL_COMPLETION] session=%d test=%q status=no_trace\n", wid, cfg.Fn)
+			default:
+				if !completionStart.IsZero() {
+					completion.elapsed += time.Since(completionStart)
+				}
+				status, reason := "complete", "queue_exhausted"
+				if !completion.exhausted() {
+					status, reason = "incomplete", "stopped"
+					if m.coverageErr != nil {
+						reason = "execution_or_checkpoint_error"
+					} else if deadlineReached {
+						reason = "max_fuzz_time"
+					} else if mainStop == "single_crash" {
+						reason = "single_crash"
+					}
+					if m.coverageErr == nil {
+						m.coverageErr = fmt.Errorf("%s: first-dispatch coverage incomplete", cfg.Fn)
+					}
+				}
+				if err := completion.save(cfg.CoverageCheckpoint); err != nil {
+					status, reason = "checkpoint_error", "write_failed"
+					m.coverageErr = errors.Join(m.coverageErr, fmt.Errorf("save coverage checkpoint for %s: %w", cfg.Fn, err))
+				}
+				completion.logSummary(wid, cfg.Fn, status, reason)
+			}
+		}
 		if entry != nil && entry.count() > 0 {
 			fmt.Printf("[ENTRY_REDUCTION] session=%d test=%q pruned=%d\n", wid, cfg.Fn, entry.pruned.Load())
 		}
@@ -500,9 +655,6 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		}
 	}()
 	quit := cfg.MaxQuit
-	if cfg.MaxWorker <= 0 {
-		cfg.MaxWorker = DefaultConfig().MaxWorker
-	}
 	newRun := func() RunContext {
 		return RunContext{
 			preExec: atomic.LoadUint32(&cfg.Phase) == 0,
@@ -511,10 +663,6 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 				groupMembers: cfg.GroupMembers, groupRepeat: cfg.GroupRepeat, disabledRules: cfg.DisabledInference,
 			},
 		}
-	}
-	var jobs chan RunContext
-	if global != nil {
-		jobs = make(chan RunContext, cfg.MaxWorker)
 	}
 	dowork := func() {
 		defer workers.Done()
@@ -525,7 +673,11 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			var run RunContext
 			if jobs != nil {
 				select {
-				case run = <-jobs:
+				case job, open := <-jobs:
+					if !open {
+						return
+					}
+					run = job
 				case <-session.Done():
 					return
 				}
@@ -533,7 +685,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 				run = newRun()
 				if !replay && !cfg.NoSchedule {
 					run.In.pairInput = pairCorpus.GetInput()
-					run.In.tryOpPair = corpusOp.Get()
+					run.In.tryOpPair = corpusOp.getInput(cfg.UseMutate)
 					if work.canceled() {
 						return
 					}
@@ -546,7 +698,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			attempt := attempts.Add(1)
 			e := Executor{}
 			run.Out = e.RunContext(session, in)
-			if err := session.Err(); !run.Out.started && err != nil && errors.Is(run.Out.Err, err) {
+			if err := session.Err(); !completeCoverage && !run.Out.started && err != nil && errors.Is(run.Out.Err, err) {
 				return
 			}
 			if in.groupMembers != "" {
@@ -563,8 +715,16 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			// consuming results while the workers are still finishing.
 			outcome := run.executionOutcome(cfg.Fn)
 			run.outcome = outcome
-			counts[outcome].Add(1)
 			run.readInstanceResults(outcome)
+			if len(run.completionPairs) > 0 {
+				if outcome == executionTimedOut {
+					fmt.Printf("{TIMEOUT_EXEC} session=%d test=%q phase=coverage_completion timeout_s=%d elapsed_s=%.3f\n",
+						wid, cfg.Fn, in.timeout, run.Out.Time.Seconds())
+				}
+				ch <- run
+				continue
+			}
+			counts[outcome].Add(1)
 			for _, result := range run.spawnResults {
 				fmt.Printf("[AFTERGO_RESULT] session=%d test=%q attempt=%d status=%s parent_instance=%d entry_instance=%d input=%s\n",
 					wid, cfg.Fn, attempt, result.Status, result.Instance, result.EntryInstance, result.Target)
@@ -584,6 +744,10 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 				fmt.Printf("{TIMEOUT_EXEC} session=%d test=%q attempt=%d timeout_s=%d elapsed_s=%.3f\n",
 					wid, cfg.Fn, attempt, in.timeout, run.Out.Time.Seconds())
 			}
+			if completeCoverage {
+				ch <- run
+				continue
+			}
 			select {
 			case <-session.Done():
 				return
@@ -597,7 +761,27 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	}
 	var inProgress, preExecInProgress int
 	dispatch := func() {
-		if global == nil {
+		if global == nil || m.coverageErr != nil {
+			return
+		}
+		if completion != nil {
+			for inProgress < cfg.MaxWorker && !work.canceled() {
+				pairs, input := completion.dispatch(session)
+				if input == nil {
+					break
+				}
+				run := newRun()
+				run.preExec = false
+				run.In.spawnTrace = true
+				run.In.pairInput = input
+				run.completionPairs = pairs
+				// The supervised jobs channel has room for every reservation.
+				jobs <- run
+				inProgress++
+			}
+			return
+		}
+		if mainStop != "" {
 			return
 		}
 		preExec := pairCorpus.InPreExec()
@@ -623,13 +807,15 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			}
 		}
 	}
-	dispatch()
 	// The same deadline reaches result waits, corpus computations and child
 	// executions. No additional execution or binary-level time limit is added.
 	for {
-		if m.etimes >= m.max {
+		if !completeCoverage && m.etimes >= m.max {
 			stop()
 			return monitorResult(m.bugs)
+		}
+		if completeCoverage && completion == nil && m.etimes >= m.max && mainStop == "" {
+			mainStop = "max_execution"
 		}
 		if work.canceled() || shouldStopByFuzzTime(startTime, cfg.MaxFuzzTime) {
 			if info {
@@ -639,21 +825,53 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			stop()
 			return monitorResult(m.bugs)
 		}
+		if completeCoverage && completion == nil && mainStop != "" && inProgress == 0 {
+			freezeCompletion()
+			if completion == nil {
+				return monitorResult(m.bugs)
+			}
+			if !completion.exhausted() {
+				if err := completion.save(cfg.CoverageCheckpoint); err != nil {
+					m.coverageErr = fmt.Errorf("save coverage checkpoint for %s: %w", cfg.Fn, err)
+					return monitorResult(m.bugs)
+				}
+				completionStart = time.Now()
+			}
+		}
+		dispatch()
+		if completion != nil && inProgress == 0 && (completion.exhausted() || m.coverageErr != nil) {
+			return monitorResult(m.bugs)
+		}
 		var ctx RunContext
 		select {
 		case ctx = <-ch:
 		case <-session.Done():
 			return monitorResult(m.bugs)
 		}
-		if work.canceled() {
-			return monitorResult(m.bugs)
-		}
-		executionID := uint64(atomic.AddInt32(&m.etimes, 1))
 		if global != nil {
 			inProgress--
 			if ctx.preExec {
 				preExecInProgress--
 			}
+		}
+		if len(ctx.completionPairs) > 0 {
+			recordCompletion(ctx)
+			executionID := uint64(completion.mainRuns) + uint64(completion.runs)
+			analysis := analyzeRunContext(session, ctx, executionID, m.bugs, cfg.SharedBugs, cfg.Bin, cfg.Fn)
+			logBugFindingsContext(session, cfg.LogCh, wid, executionID, analysis.findings)
+			if shouldStopAfterRun(cfg.SingleCrash, analysis) {
+				mainStop = "single_crash"
+				return monitorResult(m.bugs)
+			}
+			continue
+		}
+		executionID := uint64(atomic.AddInt32(&m.etimes, 1))
+		if completeCoverage {
+			activeMain = &ctx
+			recordMainStart(&ctx)
+		}
+		if work.canceled() {
+			return monitorResult(m.bugs)
 		}
 		if cfg.GroupMembers != "" {
 			label := "members"
@@ -705,16 +923,9 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			}
 			var tree instanceTree
 			validTrace := global != nil && traceReady(ctx.Out.Trace)
+			mainTrace = mainTrace || validTrace
 			if validTrace || spawn != nil && ctx.In.spawnTrace && (pairCorpus.InPreExec() || cfg.UseMutate) {
-				var instanceEdges []aftergo.EntryEdge
-				aftergo.ReadLines(session, ctx.Out.Trace, aftergo.EntryEdgeLine, func(edge aftergo.EntryEdge) {
-					instanceEdges = append(instanceEdges, edge)
-				})
-				var launches []aftergo.Trace
-				aftergo.ReadLines(session, ctx.Out.Trace, aftergo.TraceLine, func(trace aftergo.Trace) {
-					launches = append(launches, trace)
-				})
-				tree = newInstanceTree(session, instanceEdges, launches)
+				tree = readInstanceTree(session, ctx.Out.Trace)
 				if global != nil {
 					natural := ctx.In.pairInput.IsEmpty() && (ctx.In.tryOpPair == nil || len(ctx.In.tryOpPair.TryPair) == 0)
 					madeProgress = global.observe(tree, pairs, natural) || madeProgress
@@ -765,9 +976,6 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 				newSites := global.apply(&ctx, validTrace, wid, cfg.Fn, executionID)
 				madeProgress = madeProgress || ctx.preExec || global.uniqueCovered > before
 				corpusOp.OnGortCovered(gort.addPairs(newSites))
-				if len(opSignals) > 0 && corpusOp.ApplySignals(opSignals) > 0 {
-					madeProgress = true
-				}
 			} else {
 				var instancePairs []pairIDs
 				var instanceHit, instanceTimeout bool
@@ -801,17 +1009,16 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 						madeProgress = true
 						pairCorpus.OnCoveredByOp(corpusOp, newlyCovered)
 					}
-					if len(opSignals) > 0 {
-						if corpusOp.ApplySignals(opSignals) > 0 {
-							madeProgress = true
-						}
-					}
 				}
+			}
+			if corpusOp.applyRun(&ctx, wid, cfg.Fn) > 0 {
+				madeProgress = true
 			}
 		}
 		if work.canceled() {
 			return monitorResult(m.bugs)
 		}
+		activeMain = nil
 
 		if madeProgress {
 			quit = cfg.MaxQuit
@@ -819,17 +1026,23 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			quit--
 		}
 		if shouldStopAfterRun(cfg.SingleCrash, analysis) {
+			mainStop = "single_crash"
 			stop()
 			return monitorResult(m.bugs)
 		}
 		if quit <= 0 {
+			if completeCoverage {
+				if mainStop == "" {
+					mainStop = "max_quit"
+				}
+				continue
+			}
 			if info {
 				sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Fuzzing seems useless, QUIT", time.Now().String(), wid))
 			}
 			stop()
 			return monitorResult(m.bugs)
 		}
-		dispatch()
 	}
 
 }

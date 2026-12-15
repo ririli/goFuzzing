@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"toolkit/internal/oporder"
 	"toolkit/pkg/function"
 	"toolkit/pkg/goroutine"
 )
@@ -16,8 +17,9 @@ import (
 var event sync.Map
 
 type completion struct {
-	once sync.Once
-	done chan struct{}
+	once    sync.Once
+	done    chan struct{}
+	endedAt time.Time
 }
 
 func operationCompletion(id uint64) *completion {
@@ -30,15 +32,16 @@ func operationCompletion(id uint64) *completion {
 
 func completeOperation(id uint64) {
 	c := operationCompletion(id)
-	c.once.Do(func() { close(c.done) })
+	c.once.Do(func() {
+		c.endedAt = time.Now()
+		close(c.done)
+	})
 }
 
-var timeout, recovertimeout time.Duration
+var timeout time.Duration
 
 var config *Config
 var cancel chan struct{}
-
-var once sync.Once
 
 var debugSched bool
 var groupReplay bool
@@ -49,21 +52,22 @@ func init() {
 	config = NewConfig()
 	cancel = make(chan struct{})
 	timeout = time.Second * 5 // /5 = 1s OP 配对超时
-	recovertimeout = time.Second * 1
 
 	// SCHED_DEBUG=1 时关闭操作详情日志（fuzzing执行阶段）
 	debugSched = os.Getenv("SCHED_DEBUG") != "1"
 	groupReplay = os.Getenv(GroupRepeatEnv) != ""
 }
 
-// 查找当前等待 ID 对应的前置操作
-func (c *Config) findPrev(opId uint64) []uint64 {
+func (c *Config) operationWait(id uint64) (*timedOperation, []uint64) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if prevId, ok := c.preOpMap[opId]; ok {
-		return prevId
+	if control := c.timed[id]; control != nil {
+		return control, nil
 	}
-	return nil
+	if c.waitMap[id] > 0 {
+		return nil, c.preOpMap[id]
+	}
+	return nil, nil
 }
 
 func ParsePair(s string) {
@@ -95,8 +99,6 @@ func ParsePair(s string) {
 			continue
 		}
 
-		config.active[preId] = struct{}{}
-		config.active[nextId] = struct{}{}
 		config.preOpMap[nextId] = append(config.preOpMap[nextId], preId)
 		config.waitMap[nextId]++
 
@@ -105,24 +107,14 @@ func ParsePair(s string) {
 }
 
 func ParseInput() {
+	if input := os.Getenv(oporder.InputEnv); input != "" {
+		parseTimedOperations(input)
+		return
+	}
 	input_pairs := os.Getenv("InputOp")
 	if input_pairs != "" {
 		ParsePair(input_pairs)
 	}
-}
-
-func (c *Config) doWait(id uint64) (wait bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if _, ok := c.active[id]; !ok {
-		return false
-	}
-	if v, ok := c.waitMap[id]; ok {
-		if v >= 1 {
-			return true
-		}
-	}
-	return false
 }
 
 func (c *Config) waitDec(id uint64) {
@@ -140,10 +132,15 @@ func (c *Config) waitDec(id uint64) {
 
 // InstChBF channel 操作前拦截，根据调度配置决定是否等待前置 opId 完成
 func InstChBF(opId uint64) {
-	if groupReplay || !config.doWait(opId) {
+	if groupReplay {
 		return
 	}
-	for _, preID := range config.findPrev(opId) {
+	timed, predecessors := config.operationWait(opId)
+	if timed != nil {
+		timed.run()
+		return
+	}
+	for _, preID := range predecessors {
 		timer := time.NewTimer(timeout / 5)
 		select {
 		case <-operationCompletion(preID).done:

@@ -3,7 +3,6 @@ package cmd
 import (
 	"bytes"
 	"fmt"
-	"io/ioutil"
 	"log"
 	"os"
 	"os/exec"
@@ -127,7 +126,7 @@ func HandleSrcFile(src string, reg *inst.PassRegistry, passes []string) error {
 	if gofmt.HasSyntaxError(dst) {
 		// 直接丢弃插桩结果，
 		// 并将文件内容还原为原始版本。
-		err = ioutil.WriteFile(dst, iCtx.OriginalContent, 0777)
+		err = os.WriteFile(dst, iCtx.OriginalContent, 0777)
 		if err != nil {
 			log.Panicf("failed to recover file '%s'", dst)
 		}

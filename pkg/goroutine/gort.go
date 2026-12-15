@@ -9,7 +9,6 @@ import (
 
 var (
 	tracker *GoroutineTracker // goroutine生命周期追踪器
-	mu      sync.Mutex
 
 	gidMap sync.Map // OS goroutine ID(int) → gid(uint64)
 )

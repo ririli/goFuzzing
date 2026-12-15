@@ -10,7 +10,6 @@ import (
 func Lite(bin, fn string, llevel string, timeout, recovertimeout, fuzztime int, maxworker int, granularity string, disabled inference.Disabled, noEntryReduction bool) {
 	resCh := make(chan string, 100)
 	logCh := make(chan string, 100)
-	//bugset := bug.NewBugSet()
 	nolimit := make(chan struct{})
 	close(nolimit)
 	dowork := func(bin string, fn string) {
@@ -50,17 +49,13 @@ func Lite(bin, fn string, llevel string, timeout, recovertimeout, fuzztime int, 
 		}
 		total = len(tests)
 	}
-	for {
+	for cnt < total {
 		select {
 		case v := <-resCh:
 			fmt.Printf("[%v/%v]\t%s", cnt+1, total, v)
-			cnt += 1
-			if cnt == total {
-				return
-			}
+			cnt++
 		case v := <-logCh:
 			fmt.Printf("[WORKER] %s\n", v)
-		default:
 		}
 	}
 }

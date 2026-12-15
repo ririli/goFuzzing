@@ -104,7 +104,7 @@ func (co *CorpusOp) generateFromGroupedOps(ops1 []*feedback.OpInfo, group2 *opGr
 }
 
 func (co *CorpusOp) addGeneratedOp(pair *feedback.OpPair, seen map[string]struct{}) {
-	if pair == nil {
+	if pair == nil || co.terminal[opSitePair(pair)] != "" {
 		return
 	}
 	key := opPairKey(pair)

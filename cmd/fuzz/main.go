@@ -25,6 +25,7 @@ var opts struct {
 	LeakCheck   string  `long:"check" description:"the position of leakcheck [inside, outside]"`
 	Output      string  `long:"output" short:"o" description:"output directory for binary files"`
 	OutDir      string  `long:"outdir" description:"directory for aggregated bug reports (allpanic.txt / alldatarace.txt), default gopieRes"`
+	Resume      bool    `long:"resume" description:"full only: resume first-dispatch coverage from the result directory"`
 	Granularity string  `long:"granularity" description:"fuzzing granularity [goroutine, function]. Overrides FUZZ_MODE env var."`
 	NoAfterGo   bool    `long:"no-aftergo" description:"Disable AfterGo instrumentation with --task inst in goroutine mode"`
 	TestGroup   *string `long:"test-group" description:"full only: group tests in one binary by regex on their original names"`
@@ -95,6 +96,10 @@ func main() {
 	}
 	if opts.TestGroup != nil && opts.TASK != "full" {
 		fmt.Fprintln(os.Stderr, "--test-group requires --task full")
+		os.Exit(1)
+	}
+	if opts.Resume && opts.TASK != "full" {
+		fmt.Fprintln(os.Stderr, "--resume requires --task full")
 		os.Exit(1)
 	}
 	if opts.TestFilter != nil {
@@ -190,7 +195,7 @@ func main() {
 			max, _ := strconv.ParseInt(opts.MaxWoker, 10, 32)
 			maxworker = int(max)
 		}
-		if err := Full(opts.PATH, opts.LL, opts.Feature, seed, maxworker, int(timeout), int(rtimeout), int(fuzztime), granularity, opts.OutDir, opts.TestGroup, testFilterValue(opts.TestFilter), repeat, disabled, opts.NoEntryReduction); err != nil {
+		if err := Full(opts.PATH, opts.LL, opts.Feature, seed, maxworker, int(timeout), int(rtimeout), int(fuzztime), granularity, opts.OutDir, opts.TestGroup, testFilterValue(opts.TestFilter), repeat, disabled, opts.NoEntryReduction, opts.Resume); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

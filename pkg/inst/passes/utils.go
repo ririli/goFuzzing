@@ -3,12 +3,36 @@ package passes
 import (
 	"go/ast"
 	"go/token"
+	"log"
+	"os"
 	"strconv"
 	"strings"
 	"toolkit/pkg/inst"
-
-	"golang.org/x/tools/go/ast/astutil"
+	"toolkit/pkg/utils/gofmt"
 )
+
+func runFilePass(p inst.InstPass, in, out string) error {
+	iCtx, err := inst.NewInstContext(in)
+	if err != nil {
+		log.Fatalf("Analysis source code failed %v", err)
+	}
+	if err := inst.RunPass(p, iCtx); err != nil {
+		return err
+	}
+	inst.DumpAstFile(iCtx.FS, iCtx.AstFile, out)
+	if gofmt.HasSyntaxError(out) {
+		err = os.WriteFile(out, iCtx.OriginalContent, 0777)
+		if err != nil {
+			log.Panicf("failed to recover file '%s'", out)
+		}
+	}
+	return nil
+}
+
+// 在非切片节点旁插入语句时，astutil.Cursor 会 panic。保留各遍历回调原有的恢复行为。
+func recoverInsertionPanic() {
+	recover()
+}
 
 func NewArgCall(strPkg, strCallee string, vecExprArg []ast.Expr) *ast.CallExpr {
 	newIdentPkg := &ast.Ident{
@@ -89,10 +113,6 @@ func SelectorCallerHasTypes(iCtx *inst.InstContext, selExpr *ast.SelectorExpr, t
 	}
 
 	return false
-}
-
-func getContextString(iCtx *inst.InstContext, c *astutil.Cursor) string {
-	return iCtx.FS.Position(c.Node().Pos()).String()
 }
 
 func IsTestFunc(n ast.Node) bool {

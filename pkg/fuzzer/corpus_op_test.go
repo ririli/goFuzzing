@@ -3,6 +3,7 @@ package fuzzer
 import (
 	"testing"
 
+	"toolkit/internal/oporder"
 	"toolkit/pkg/feedback"
 )
 
@@ -68,8 +69,8 @@ func TestNewCorpusOp(t *testing.T) {
 	if co.pairTimeouts == nil {
 		t.Error("pairTimeouts should be initialized")
 	}
-	if co.selectNum != 1 {
-		t.Errorf("selectNum = %d, want 1", co.selectNum)
+	if co.selectNum != opBatchSize {
+		t.Errorf("selectNum = %d, want %d", co.selectNum, opBatchSize)
 	}
 	if co.generated {
 		t.Error("generated should be false")
@@ -297,11 +298,11 @@ func TestCorpusOp_Get_AfterGenerated(t *testing.T) {
 	co := NewCorpusOp(&phase)
 	co.generated = true
 
-	// 直接手动填充 TryPairs
+	// 直接手动填充候选集
 	opClose := makeOpInfo(1, 10, 0x100, feedback.OpTypeClose, feedback.OpKindChannel)
 	opSend := makeOpInfo(2, 20, 0x100, feedback.OpTypeSend, feedback.OpKindChannel)
 	pair := &feedback.OpPair{Op1: opClose, Op2: opSend, Danger: feedback.DangerCloseBeforeSend}
-	co.TryPairs[opPairKey(pair)] = pair
+	co.SusConPairs[opPairKey(pair)] = pair
 
 	out := co.Get()
 	if out == nil {
@@ -420,7 +421,7 @@ func TestCorpusOp_OpScore(t *testing.T) {
 	}
 
 	// 有超时：5.0 - 2 = 3.0
-	co.pairTimeouts[key] = 1
+	co.pairTimeouts[opSitePair(pair)] = 1
 	if score := co.opScore(key); score != 3.0 {
 		t.Errorf("opScore() after 1 timeout = %.2f, want 3.00", score)
 	}
@@ -431,9 +432,9 @@ func TestCorpusOp_OpScore(t *testing.T) {
 	}
 }
 
-// ---------- ApplySignals ----------
+// ---------- Apply process results ----------
 
-func TestCorpusOp_ApplySignals_Covered(t *testing.T) {
+func TestCorpusOp_ApplyRun_Covered(t *testing.T) {
 	var phase uint32 = 1
 	co := NewCorpusOp(&phase)
 	co.generated = true
@@ -443,12 +444,9 @@ func TestCorpusOp_ApplySignals_Covered(t *testing.T) {
 	pair := &feedback.OpPair{Op1: opClose, Op2: opSend, Danger: feedback.DangerCloseBeforeSend}
 	key := opPairKey(pair)
 	co.SusConPairs[key] = pair
-	co.TryPairs[key] = pair
-
-	signals := []*feedback.CoverageSignal{
-		{PreID: 1, NextID: 2, Success: true, Kind: feedback.SignalOpCovered},
-	}
-	co.ApplySignals(signals)
+	input := co.Get()
+	run := opResultRun(input, oporder.Result{Target: input.Targets[0], Status: oporder.Covered})
+	co.applyRun(&run, 1, t.Name())
 
 	// COVERED → SusConPairs → CoveredConPairs
 	if _, ok := co.SusConPairs[key]; ok {
@@ -459,7 +457,7 @@ func TestCorpusOp_ApplySignals_Covered(t *testing.T) {
 	}
 }
 
-func TestCorpusOp_ApplySignals_TimeoutRemoval(t *testing.T) {
+func TestCorpusOp_ApplyRun_TimeoutRemoval(t *testing.T) {
 	var phase uint32 = 1
 	co := NewCorpusOp(&phase)
 	co.generated = true
@@ -469,17 +467,15 @@ func TestCorpusOp_ApplySignals_TimeoutRemoval(t *testing.T) {
 	pair := &feedback.OpPair{Op1: opClose, Op2: opSend, Danger: feedback.DangerCloseBeforeSend}
 	key := opPairKey(pair)
 	co.SusConPairs[key] = pair
-	co.TryPairs[key] = pair
-
-	signal := &feedback.CoverageSignal{
-		PreID: 1, NextID: 2, Success: false, Kind: feedback.SignalOpTimeout,
-	}
-	for i := 0; i < opMaxTimeouts; i++ {
-		co.ApplySignals([]*feedback.CoverageSignal{signal})
-		// 恢复 TryPairs
-		if _, ok := co.SusConPairs[key]; ok {
-			co.TryPairs[key] = pair
+	for _, wait := range []int{100, 200, 400, 800, 1000} {
+		input := co.Get()
+		if input == nil || input.Targets[0].WaitMS != wait {
+			t.Fatalf("input = %+v, want %d ms wait", input, wait)
 		}
+		target := input.Targets[0]
+		run := opResultRun(input, oporder.Result{Target: target, Status: oporder.Timeout, WaitMicros: target.Wait().Microseconds()})
+		co.applyRun(&run, 1, t.Name())
+		co.applyRun(&run, 1, t.Name()) // same feedback is counted only once
 	}
 
 	if _, ok := co.SusConPairs[key]; ok {
@@ -490,7 +486,7 @@ func TestCorpusOp_ApplySignals_TimeoutRemoval(t *testing.T) {
 	}
 }
 
-func TestCorpusOp_ApplySignals_SelectNumExpansion(t *testing.T) {
+func TestCorpusOp_ApplyRun_TimeoutKeepsCapacity(t *testing.T) {
 	var phase uint32 = 1
 	co := NewCorpusOp(&phase)
 	co.generated = true
@@ -500,15 +496,15 @@ func TestCorpusOp_ApplySignals_SelectNumExpansion(t *testing.T) {
 	pair := &feedback.OpPair{Op1: opClose, Op2: opSend, Danger: feedback.DangerCloseBeforeSend}
 	key := opPairKey(pair)
 	co.SusConPairs[key] = pair
-	co.TryPairs[key] = pair
 	origSelectNum := co.selectNum
 
-	co.ApplySignals([]*feedback.CoverageSignal{
-		{PreID: 1, NextID: 2, Success: false, Kind: feedback.SignalOpTimeout},
-	})
+	input := co.Get()
+	target := input.Targets[0]
+	run := opResultRun(input, oporder.Result{Target: target, Status: oporder.Timeout, WaitMicros: target.Wait().Microseconds()})
+	co.applyRun(&run, 1, t.Name())
 
-	if co.selectNum != origSelectNum*2 {
-		t.Errorf("selectNum = %d, want %d (doubled)", co.selectNum, origSelectNum*2)
+	if co.selectNum != origSelectNum {
+		t.Errorf("selectNum = %d, want %d", co.selectNum, origSelectNum)
 	}
 }
 
@@ -527,7 +523,7 @@ func TestCorpusOp_RefillTryPairs(t *testing.T) {
 		key := opPairKey(pair)
 		co.SusConPairs[key] = pair
 		if i == 0 {
-			co.pairTimeouts[key] = 3 // 降低优先级
+			co.pairTimeouts[opSitePair(pair)] = 3 // 降低优先级
 		}
 	}
 

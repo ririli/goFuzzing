@@ -7,7 +7,6 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
-	"io/ioutil"
 	"log"
 	"os"
 	"path/filepath"
@@ -17,7 +16,7 @@ import (
 
 // NewInstContext 根据给定的 Golang 源文件创建 InstContext
 func NewInstContext(goSrcFile string) (*InstContext, error) {
-	oldSource, err := ioutil.ReadFile(goSrcFile)
+	oldSource, err := os.ReadFile(goSrcFile)
 	if err != nil {
 		return nil, err
 	}

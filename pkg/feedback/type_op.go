@@ -1,6 +1,10 @@
 package feedback
 
-import "fmt"
+import (
+	"fmt"
+
+	"toolkit/internal/oporder"
+)
 
 // OpKind 操作对象类型枚举
 type OpKind string
@@ -56,6 +60,8 @@ type OpPair struct {
 }
 type InputOpPair struct {
 	TryPair []*OpPair
+	Targets []oporder.Target
+	BatchID uint64
 }
 
 // MatchOpPair 判断两个操作是否构成危险对（操作同一对象 + 危险组合）

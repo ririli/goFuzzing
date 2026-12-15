@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +14,7 @@ import (
 	"toolkit/pkg/fuzzer"
 )
 
-func Full(path string, llevel string, feature string, seed int64, maxworker int, timeout, rtimeout, fuzztime int, granularity string, outDir string, testGroup *string, testFilter string, repeat int, disabled inference.Disabled, noEntryReduction bool) error {
+func Full(path string, llevel string, feature string, seed int64, maxworker int, timeout, rtimeout, fuzztime int, granularity string, outDir string, testGroup *string, testFilter string, repeat int, disabled inference.Disabled, noEntryReduction, resume bool) error {
 	if timeout == 0 {
 		timeout = 30
 	}
@@ -55,7 +56,11 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 			fmt.Printf("[Fuzzer] bug reports appended to %s (allpanic.txt / alldatarace.txt)\n", outDir)
 		}
 	}()
-	resCh := make(chan string, 100000)
+	type testResult struct {
+		message     string
+		coverageErr error
+	}
+	resCh := make(chan testResult, 100000)
 	logCh := make(chan string, 100000)
 	// 并发控制：max 是同时 fuzz 的测试函数数，每个测试再起 MaxWorker 个子进程，
 	// 两者乘积即被测进程总数，需与逻辑核数对齐（超卖会让 barrier 误判 infeasible）。
@@ -70,8 +75,6 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 
 	// 二进制文件对应的测试函数
 	bin2tests := make(map[string][]string)
-
-	//bugset := bug.NewBugSet()
 
 	// 将测试与 visitor 绑定到各二进制文件
 	total := 0
@@ -105,6 +108,25 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 		}
 		if total == 0 {
 			return fmt.Errorf("--test-filter matched no tests under %s", path)
+		}
+	}
+
+	checkpointDirs := make(map[string]string)
+	if mode == fuzzer.ModeGoroutine && feature != "mu" && feature != "nosched" {
+		for bin := range bin2tests {
+			abs, err := filepath.Abs(bin)
+			if err != nil {
+				return err
+			}
+			info, err := os.Stat(abs)
+			if err != nil {
+				return err
+			}
+			// Instrumented site IDs only apply to the binary and options
+			// that produced the original trace.
+			key := fmt.Sprintf("%q %d %d %q %d %d %d %q %t", abs, info.Size(), info.ModTime().UnixNano(),
+				feature, seed, timeout, rtimeout, disabled.String(), noEntryReduction)
+			checkpointDirs[bin] = filepath.Join(outDir, ".done", ".first-dispatch", fmt.Sprintf("%x", sha256.Sum256([]byte(key))))
 		}
 	}
 
@@ -144,6 +166,11 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 					cfg.RandomSelect = true
 					cfg.RandomSeed = seed
 				}
+				if dir := checkpointDirs[bin]; dir != "" && cfg.GroupRepeat <= 1 {
+					key := fmt.Sprintf("%q %q", cfg.Fn, cfg.GroupMembers)
+					cfg.CoverageCheckpoint = filepath.Join(dir, fmt.Sprintf("%x.gob", sha256.Sum256([]byte(key))))
+					cfg.ResumeCoverage = resume
+				}
 
 				<-limit
 				go func(cfg *fuzzer.Config) {
@@ -155,12 +182,16 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 					var res string
 					if ok {
 						res = fmt.Sprintf("%s\tFAIL\t%s\n", cfg.Fn, detail[1])
+					} else if m.CoverageError() != nil {
+						res = fmt.Sprintf("%s\tCOVERAGE_INCOMPLETE\n", cfg.Fn)
+					} else if m.CoverageResumed() {
+						res = fmt.Sprintf("%s\tCOVERAGE_COMPLETE\n", cfg.Fn)
 					} else if cfg.GroupMembers != "" {
 						res = fmt.Sprintf("%s\t%s\n", cfg.Fn, m.GroupStatus())
 					} else {
 						res = fmt.Sprintf("%s\tPASS\n", cfg.Fn)
 					}
-					resCh <- res
+					resCh <- testResult{res, m.CoverageError()}
 				}(cfg)
 			}
 		}
@@ -173,11 +204,21 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 		fmt.Println("no tests found")
 		return nil
 	}
-	cnt := 0
+	cnt, incomplete := 0, 0
+	coverageResult := func() error {
+		if incomplete > 0 {
+			return fmt.Errorf("first-dispatch coverage incomplete in %d test session(s)", incomplete)
+		}
+		return nil
+	}
 	for {
 		select {
 		case v := <-resCh:
-			fmt.Printf("%v [%v/%v]\t%s", time.Now().String(), cnt+1, total, v)
+			fmt.Printf("%v [%v/%v]\t%s", time.Now().String(), cnt+1, total, v.message)
+			if v.coverageErr != nil {
+				incomplete++
+				fmt.Fprintln(os.Stderr, v.coverageErr)
+			}
 			cnt++
 			if cnt == total {
 				// A session can finish with group results still queued in logCh.
@@ -187,11 +228,11 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 						case line := <-logCh:
 							fmt.Printf("%v [WORKER] %s\n", time.Now().String(), line)
 						default:
-							return nil
+							return coverageResult()
 						}
 					}
 				}
-				return nil
+				return coverageResult()
 			}
 		case v := <-logCh:
 			fmt.Printf("%v [WORKER] %s\n", time.Now().String(), v)

@@ -18,6 +18,18 @@ type instanceTree struct {
 	launches  map[aftergo.Path][]uint64
 }
 
+func readInstanceTree(ctx context.Context, output string) instanceTree {
+	var edges []aftergo.EntryEdge
+	aftergo.ReadLines(ctx, output, aftergo.EntryEdgeLine, func(edge aftergo.EntryEdge) {
+		edges = append(edges, edge)
+	})
+	var launches []aftergo.Trace
+	aftergo.ReadLines(ctx, output, aftergo.TraceLine, func(trace aftergo.Trace) {
+		launches = append(launches, trace)
+	})
+	return newInstanceTree(ctx, edges, launches)
+}
+
 func newInstanceTree(ctx context.Context, edges []aftergo.EntryEdge, traces []aftergo.Trace) instanceTree {
 	if len(edges) == 0 {
 		return instanceTree{}

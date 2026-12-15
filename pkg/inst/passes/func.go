@@ -31,10 +31,7 @@ func (p *FunctionPass) After(iCtx *inst.InstContext) {
 
 func (p *FunctionPass) GetPreApply(iCtx *inst.InstContext) func(*astutil.Cursor) bool {
 	return func(c *astutil.Cursor) bool {
-		defer func() {
-			if r := recover(); r != nil {
-			}
-		}()
+		defer recoverInsertionPanic()
 
 		switch concrete := c.Node().(type) {
 		case *ast.FuncDecl:

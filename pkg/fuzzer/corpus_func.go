@@ -360,10 +360,6 @@ func (p *CorpusFunc) funcScore(key string) float64 {
 	return pair.Confidence*10 - float64(p.pairTimeouts[key])*2 - float64(p.attempts[key])*0.25
 }
 
-func hasFuncSignalPair(pairs map[string]*feedback.SuspiciousPairInfo, signalKey string) bool {
-	return (&CorpusFunc{}).hasSignalPair(pairs, signalKey)
-}
-
 func (p *CorpusFunc) hasSignalPair(pairs map[string]*feedback.SuspiciousPairInfo, signalKey string) bool {
 	for _, pair := range pairs {
 		if p.canceled() {
@@ -374,15 +370,6 @@ func (p *CorpusFunc) hasSignalPair(pairs map[string]*feedback.SuspiciousPairInfo
 		}
 	}
 	return false
-}
-
-func removeFuncSignalPairs(
-	pairs map[string]*feedback.SuspiciousPairInfo,
-	signalKey string,
-	timeouts map[string]int,
-	tryPairs map[string]*feedback.SuspiciousPairInfo,
-) {
-	(&CorpusFunc{}).removeSignalPairs(pairs, signalKey, timeouts, tryPairs)
 }
 
 func (p *CorpusFunc) removeSignalPairs(
@@ -410,14 +397,6 @@ func (p *CorpusFunc) removeSignalPairs(
 
 func (p *CorpusFunc) indexPairsLocked() (*pairIndexes[*feedback.SuspiciousPairInfo], bool) {
 	return newPairIndexes(&p.sessionWork, p.CoveredConPairs, p.SusConPairs, p.InfeasiblePairs)
-}
-
-func (p *CorpusFunc) addInferredPairLocked(fid1, fid2 uint64, confidence float64, sourceType string) bool {
-	indexes, ok := p.indexPairsLocked()
-	if !ok {
-		return false
-	}
-	return p.addInferredPairIndexedLocked(indexes, fid1, fid2, confidence, sourceType)
 }
 
 func (p *CorpusFunc) addInferredPairIndexedLocked(indexes *pairIndexes[*feedback.SuspiciousPairInfo], fid1, fid2 uint64, confidence float64, sourceType string) bool {
@@ -514,21 +493,6 @@ func (p *CorpusFunc) inferFromAnchorIndexedLocked(indexes *pairIndexes[*feedback
 
 	inferSide(anchor.FuncID1, anchor.FuncID2)
 	inferSide(anchor.FuncID2, anchor.FuncID1)
-	return changed
-}
-
-func (p *CorpusFunc) inferFromAllCoveredLocked() int {
-	indexes, ok := p.indexPairsLocked()
-	if !ok {
-		return 0
-	}
-	changed := 0
-	for _, pair := range p.CoveredConPairs {
-		if p.canceled() {
-			return 0
-		}
-		changed += p.inferFromAnchorIndexedLocked(indexes, pair)
-	}
 	return changed
 }
 

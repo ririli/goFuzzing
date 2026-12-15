@@ -169,7 +169,8 @@ func TestCorpusOpSessionRetainsFunctionAndSelectSemantics(t *testing.T) {
 	if !co.generated {
 		t.Fatal("uncanceled generation must complete")
 	}
-	if input := co.Get(); input == nil || len(input.TryPair) != len(want) {
-		t.Fatal("uncanceled session must dispatch every selected pair")
+	first, second := co.Get(), co.Get()
+	if first == nil || second == nil || len(first.TryPair) != 4 || len(second.TryPair) != 1 {
+		t.Fatal("reverse dependencies must be dispatched in separate child processes")
 	}
 }

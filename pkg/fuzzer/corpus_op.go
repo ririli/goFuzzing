@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"toolkit/internal/oporder"
 	"toolkit/pkg/feedback"
 )
 
@@ -28,19 +29,22 @@ type CorpusOp struct {
 	InfeasiblePairs map[string]*feedback.OpPair // 不可行操作对（超时过多）
 	TryPairs        map[string]*feedback.OpPair // 本轮 fuzzing 输入
 
-	pairTimeouts map[string]int    // pairKey -> 累计超时次数
-	attempts     map[string]uint64 // dispatch count, including executions without signals
-	selectNum    int               // 从 SusConPairs 选取数量，初始=1，自适应调整（上限 64）
-	generated    bool              // 是否已从 goroutine 对生成过 OP 种子（只生成一次）
-	collected    bool              // 预执行阶段是否已成功收集过 OP 信息（只收集一次，避免跨运行 ObjAddr 不一致）
+	pairTimeouts map[oporder.Pair]int
+	attempts     map[oporder.Pair]uint64
+	inFlight     map[oporder.Pair]*feedback.InputOpPair
+	terminal     map[oporder.Pair]string
+	nextBatch    uint64
+	selectNum    int  // OP batch capacity, independent of rendezvous timeouts
+	generated    bool // 是否已从 goroutine 对生成过 OP 种子（只生成一次）
+	collected    bool // 预执行阶段是否已成功收集过 OP 信息（只收集一次，避免跨运行 ObjAddr 不一致）
 
 	phase *uint32 // 指向 cfg.Phase，读取预执行/fuzzing 阶段状态
 }
 
-const (
-	opMaxTimeouts  = 5  // op 对连续超时阈值
-	opMaxSelectNum = 64 // selectNum 上限
-)
+var opWaitLevels = [...]int{100, 200, 400, 800, oporder.MaxWaitMS}
+
+const opMaxTimeouts = len(opWaitLevels)
+const opBatchSize = 4
 
 // NewCorpusOp 创建并初始化 CorpusOp
 func NewCorpusOp(phase *uint32) *CorpusOp {
@@ -52,8 +56,11 @@ func NewCorpusOp(phase *uint32) *CorpusOp {
 		SusConPairs:     make(map[string]*feedback.OpPair),
 		InfeasiblePairs: make(map[string]*feedback.OpPair),
 		TryPairs:        make(map[string]*feedback.OpPair),
-		pairTimeouts:    make(map[string]int),
-		selectNum:       1,
+		pairTimeouts:    make(map[oporder.Pair]int),
+		attempts:        make(map[oporder.Pair]uint64),
+		inFlight:        make(map[oporder.Pair]*feedback.InputOpPair),
+		terminal:        make(map[oporder.Pair]string),
+		selectNum:       opBatchSize,
 		generated:       false,
 		phase:           phase,
 	}
@@ -166,6 +173,10 @@ func opSignalKey(preID, nextID uint64) string {
 	return fmt.Sprintf("%d-%d", preID, nextID)
 }
 
+func opSitePair(pair *feedback.OpPair) oporder.Pair {
+	return oporder.Pair{Pre: pair.Op1.OpId, Next: pair.Op2.OpId}
+}
+
 // generateFromOps 从两组操作生成危险 OpPair（内部辅助函数）
 // caller 负责持有 co.mu 写锁
 func (co *CorpusOp) generateFromOps(ops1, ops2 []*feedback.OpInfo, seen map[string]struct{}) {
@@ -178,10 +189,6 @@ func (co *CorpusOp) generateFromOps(ops1, ops2 []*feedback.OpInfo, seen map[stri
 // Standalone entry points share the same matching rules as batch generation.
 func (co *CorpusOp) generateFromPair(pair *feedback.GortPairInfo, seen map[string]struct{}) {
 	co.generateFromGortGroups(pair, seen, make(map[uint64]*opGroup))
-}
-
-func (co *CorpusOp) generateFromFuncPair(pair *feedback.SuspiciousPairInfo, seen map[string]struct{}) {
-	co.generateFromFuncGroups(pair, seen, make(map[uint64]*opGroup))
 }
 
 // TryEndPreExec goroutine预执行结束时，一次性从 covered goroutine 对生成全部 OP 对
@@ -272,9 +279,11 @@ func (co *CorpusOp) TryEndPreExecForFunc(cf *CorpusFunc) {
 		len(co.SusConPairs), len(covered))
 }
 
-// Get 返回 TryPairs 作为 InputOpPair
-// 预执行阶段（generated=false）返回 nil；fuzzing 阶段返回 TryPairs 副本
 func (co *CorpusOp) Get() *feedback.InputOpPair {
+	return co.getInput(true)
+}
+
+func (co *CorpusOp) getInput(adaptive bool) *feedback.InputOpPair {
 	if !co.lock(&co.mu) {
 		return nil
 	}
@@ -282,25 +291,25 @@ func (co *CorpusOp) Get() *feedback.InputOpPair {
 	if !co.generated {
 		return nil
 	}
-	if co.attempts == nil {
-		co.attempts = make(map[string]uint64)
-	}
-	if len(co.SusConPairs) > 0 {
-		co.RefillTryPairs()
-	}
-	if co.canceled() {
+	co.RefillTryPairs()
+	if co.canceled() || len(co.TryPairs) == 0 {
 		return nil
 	}
-	result := make([]*feedback.OpPair, 0, len(co.TryPairs))
-	for key, pair := range co.TryPairs {
-		if co.canceled() {
-			return nil
-		}
-		result = append(result, pair)
-		co.attempts[key]++
+	input := &feedback.InputOpPair{TryPair: make([]*feedback.OpPair, 0, len(co.TryPairs))}
+	if adaptive {
+		co.nextBatch++
+		input.BatchID = co.nextBatch
 	}
-
-	return &feedback.InputOpPair{TryPair: result}
+	for _, pair := range co.TryPairs {
+		site := opSitePair(pair)
+		input.TryPair = append(input.TryPair, pair)
+		co.attempts[site]++
+		if adaptive {
+			input.Targets = append(input.Targets, oporder.Target{Pair: site, WaitMS: opWaitLevels[co.pairTimeouts[site]]})
+			co.inFlight[site] = input
+		}
+	}
+	return input
 }
 
 // OnGortCovered goroutine 对被 COVERED 时，增量生成对应 OP 对
@@ -402,130 +411,44 @@ func (co *CorpusOp) RefillTryPairs() {
 		if co.canceled() {
 			return
 		}
-		candidates = append(candidates, cand{key, pair, co.opScore(key)})
+		if pair == nil || pair.Op1 == nil || pair.Op2 == nil {
+			continue
+		}
+		site := opSitePair(pair)
+		if co.terminal[site] == "" && co.inFlight[site] == nil &&
+			site.Pre != 0 && site.Next != 0 && site.Pre != site.Next {
+			candidates = append(candidates, cand{key, pair, co.opScore(key)})
+		}
 	}
 
 	if !co.sort(candidates, func(i, j int) bool {
-		return candidates[i].score > candidates[j].score
+		if candidates[i].score != candidates[j].score {
+			return candidates[i].score > candidates[j].score
+		}
+		return candidates[i].key < candidates[j].key
 	}) {
 		return
 	}
 
-	n := co.selectNum
-	if n > len(candidates) {
-		n = len(candidates)
-	}
-	for i := 0; i < n; i++ {
-		if co.canceled() {
+	predecessors := make(map[uint64]uint64, co.selectNum)
+	for _, candidate := range candidates {
+		if co.canceled() || len(co.TryPairs) == co.selectNum {
 			return
 		}
-		co.TryPairs[candidates[i].key] = candidates[i].pair
+		site := opSitePair(candidate.pair)
+		if addOpDependency(predecessors, site) {
+			co.TryPairs[candidate.key] = candidate.pair
+		}
 	}
 }
 
 // opScore 计算 OP pair 的综合调度优先级
 // 所有 OP 种子无置信度区分，统一使用基准分 0.5
 func (co *CorpusOp) opScore(key string) float64 {
-	if _, ok := co.SusConPairs[key]; !ok {
+	pair := co.SusConPairs[key]
+	if pair == nil {
 		return -1
 	}
-	return 0.5*10 - float64(co.pairTimeouts[key])*2 - float64(co.attempts[key])*0.25
-}
-
-// ApplySignals 应用 OP 级别调度有效性信号
-//
-// COVERED_OP → SusConPairs → CoveredConPairs（验证成功）
-// TIMEOUT_OP → 累计超时 → >= opMaxTimeouts → InfeasiblePairs（淘汰）
-// 无 COVERED 但有 TIMEOUT → selectNum 翻倍扩大搜索范围
-func (co *CorpusOp) ApplySignals(signals []*feedback.CoverageSignal) int {
-	if !co.lock(&co.mu) {
-		return 0
-	}
-	defer co.mu.Unlock()
-
-	// 分类信号
-	coveredSigKeys := make(map[string]struct{})
-	timeoutSigKeys := make(map[string]struct{})
-	for _, sig := range signals {
-		if co.canceled() {
-			return 0
-		}
-		if sig == nil {
-			continue
-		}
-		if sig.Kind != feedback.SignalOpCovered && sig.Kind != feedback.SignalOpTimeout {
-			continue
-		}
-		sk := opSignalKey(sig.PreID, sig.NextID)
-		if sig.Success {
-			coveredSigKeys[sk] = struct{}{}
-		} else {
-			timeoutSigKeys[sk] = struct{}{}
-		}
-	}
-
-	// Match pending candidates, including delayed worker results.
-	for sk := range timeoutSigKeys {
-		if co.canceled() {
-			return 0
-		}
-		if _, covered := coveredSigKeys[sk]; covered {
-			continue
-		}
-		for tryKey, tryPair := range co.SusConPairs {
-			if co.canceled() {
-				return 0
-			}
-			if opSignalKey(tryPair.Op1.OpId, tryPair.Op2.OpId) != sk {
-				continue
-			}
-			co.pairTimeouts[tryKey]++
-			if co.pairTimeouts[tryKey] >= opMaxTimeouts {
-				co.InfeasiblePairs[tryKey] = tryPair
-				delete(co.SusConPairs, tryKey)
-				delete(co.pairTimeouts, tryKey)
-				fmt.Printf("[op_signal] op pair %s infeasible after %d timeouts\n",
-					tryKey, opMaxTimeouts)
-			}
-		}
-	}
-
-	// Match pending candidates: another worker may have replaced TryPairs.
-	intersection := make(map[string]*feedback.OpPair)
-	for tryKey, tryPair := range co.SusConPairs {
-		if co.canceled() {
-			return 0
-		}
-		if _, ok := coveredSigKeys[opSignalKey(tryPair.Op1.OpId, tryPair.Op2.OpId)]; ok {
-			intersection[tryKey] = tryPair
-		}
-	}
-	if co.canceled() {
-		return 0
-	}
-
-	// 无 COVERED 但有 TIMEOUT → 扩大 selectNum
-	if len(intersection) == 0 && len(timeoutSigKeys) > 0 {
-		co.selectNum *= 2
-		if co.selectNum > opMaxSelectNum {
-			co.selectNum = opMaxSelectNum
-		}
-	}
-
-	// COVERED 对：SusConPairs → CoveredConPairs
-	for key, pair := range intersection {
-		if co.canceled() {
-			return 0
-		}
-		co.CoveredConPairs[key] = pair
-		delete(co.SusConPairs, key)
-		delete(co.pairTimeouts, key)
-		fmt.Printf("[op_signal] op pair %s COVERED → covered\n", key)
-	}
-
-	co.RefillTryPairs()
-	if co.canceled() {
-		return 0
-	}
-	return len(intersection)
+	site := opSitePair(pair)
+	return 0.5*10 - float64(co.pairTimeouts[site])*2 - float64(co.attempts[site])*0.25
 }

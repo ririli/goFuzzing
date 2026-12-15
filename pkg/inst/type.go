@@ -35,9 +35,6 @@ func (i *InstContext) GetMetadata(key string) (interface{}, bool) {
 
 // InstPass 定义了用于对单个 Golang 源码文件插桩的 Pass 形态
 type InstPass interface {
-	// Deps 返回依赖的 Pass 列表
-	// Deps() []string
-
 	Before(iCtx *InstContext)
 
 	GetPreApply(iCtx *InstContext) func(*astutil.Cursor) bool
