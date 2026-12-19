@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-const Version = 1
+const Version = 2
 
 // One manifest per fresh source copy. GIDs are supplied by the AST pass,
 // never reconstructed from the SSA traversal order.

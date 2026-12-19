@@ -13,6 +13,26 @@ import ("sync"; "sync/atomic")
 var X int
 var mu sync.Mutex
 var counter int64
+var once sync.Once
+var wg sync.WaitGroup
+var typed atomic.Int64
+var pool sync.Pool
+var Y int
+func load(){_ = atomic.LoadInt64(&counter)}
+func store(){atomic.StoreInt64(&counter,1)}
+func onlyX(){mu.Lock(); X++; mu.Unlock()}
+func onlyY(){mu.Lock(); Y++; mu.Unlock()}
+func withOnce(){once.Do(func(){X++})}
+func withDynamic(f func()){once.Do(f)}
+func wait(){wg.Add(1);wg.Done();wg.Wait()}
+func typedLoad(){_ = typed.Load()}
+func typedStore(){typed.Store(1)}
+func usePool(){_ = pool.Get()}
+func mixed(f func()){X++;f()}
+func nested(){go onlyX()}
+func parent(){go pure(X)}
+func arithmetic(n int){for i:=0;i<n;i++{_ = n/i}}
+func recv(c chan int){<-c;close(c)}
 func lock(){mu.Lock();mu.Unlock()}
 func atom(){atomic.AddInt64(&counter,1)}
 func set(m map[int]int){m[0]=1}
@@ -43,6 +63,20 @@ func launch(flag bool, f func(), c chan int){
  go f()
  go lock()
  go atom()
+ go load()
+ go store()
+ go onlyY()
+ go withOnce()
+ go withDynamic(f)
+ go wait()
+ go typedLoad()
+ go typedStore()
+ go usePool()
+ go mixed(f)
+ go nested()
+ go parent()
+ go arithmetic(4)
+ go recv(make(chan int))
  go recursive()
  go spawnUnknown(f)
  b:=new(box)
@@ -89,7 +123,7 @@ func TestSummaryAndBuildBinding(t *testing.T) {
 	}
 	pure := site("pure(X)")
 	x := site("read(&x)")
-	if !pure.Local || len(pure.Reads) != 0 {
+	if len(pure.Unknown) != 0 || len(pure.Reads) != 0 {
 		t.Fatalf("argument charged to child: %+v", pure)
 	}
 	for _, tc := range []struct{ a, b, want string }{
@@ -97,25 +131,40 @@ func TestSummaryAndBuildBinding(t *testing.T) {
 		{"write(p)", "read(&y)", "direct"},
 		{"func(){x++", "read(&x)", "direct"},
 		{"later(&x)", "read(&x)", "direct"},
-		{"later(&x)", "nest(&x)", "subtree"},
-		{"pure(X)", "read(&x)", "local"},
-		{"pure(i)", "pure(i)", "local"},
-		{"pure(X)", "send(", "sync"},
+		{"later(&x)", "nest(&x)", "independent"},
+		{"pure(X)", "read(&x)", "independent"},
+		{"pure(i)", "pure(i)", "independent"},
+		{"pure(X)", "send(", "independent"},
 		{"pure(X)", "f()", "unknown"},
 		{"pure(X)", "recursive()", "unknown"},
-		{"pure(X)", "spawnUnknown(", "unknown"},
+		{"pure(X)", "spawnUnknown(", "independent"},
 		{"whole(", "viaField(", "direct"},
 		{"set(m)", "get(m)", "direct"},
-		{"pure(X)", "func(){panic", "unknown"},
-		{"func(){_ = X}", "func(){_ = X+", "indirect"},
+		{"pure(X)", "func(){panic", "independent"},
+		{"func(){_ = X}", "func(){_ = X+", "independent"},
+		{"onlyX()", "onlyY()", "independent"},
+		{"onlyX()", "nested()", "independent"},
+		{"onlyX()", "parent()", "direct"},
+		{"onlyX()", "withOnce()", "direct"},
+		{"onlyX()", "mixed(", "direct"},
+		{"onlyY()", "mixed(", "unknown"},
+		{"lock()", "withDynamic(", "unknown"},
+		{"lock()", "usePool()", "unknown"},
+		{"lock()", "wait()", "independent"},
+		{"typedLoad()", "typedStore()", "direct"},
+		{"typedStore()", "load()", "independent"},
+		{"read(p)", "pure(X)", "unknown"},
+		{"onlyX()", "func(){s:=", "direct"},
+		{"onlyY()", "func(){s:=", "independent"},
+		{"lock()", "arithmetic(", "independent"},
+		{"send(", "recv(", "independent"},
+		{"load()", "load()", "independent"},
+		{"store()", "load()", "direct"},
+		{"store()", "store()", "direct"},
+		{"atom()", "load()", "direct"},
 	} {
 		if got := Decision(site(tc.a), site(tc.b)); got != tc.want {
 			t.Errorf("%s / %s: %s, want %s; %+v %+v", tc.a, tc.b, got, tc.want, site(tc.a), site(tc.b))
-		}
-	}
-	for _, name := range []string{"lock()", "atom()"} {
-		if s := site(name); len(s.Sync) == 0 || s.Local {
-			t.Fatalf("missed sync in %s: %+v", name, s)
 		}
 	}
 	if Decision(nil, x) != "missing" {
@@ -144,8 +193,16 @@ func TestSummaryAndBuildBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	index, err := Load(file, bin)
-	if err != nil || !index.Sites[123].Local || index.Sites[124] != nil {
+	if err != nil || index.Sites[123] == nil || index.Sites[124] != nil {
 		t.Fatalf("mapping: %+v %v", index, err)
+	}
+	legacy := filepath.Join(dir, "legacy.json")
+	m.Version = 1
+	if err := m.Save(legacy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(legacy, bin); err == nil {
+		t.Fatal("legacy SSA manifest accepted")
 	}
 	put(bin, "other")
 	if _, err := Load(file, bin); err == nil {

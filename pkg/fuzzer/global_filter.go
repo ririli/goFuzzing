@@ -35,7 +35,7 @@ func (f *entryFilter) skip(p instancePair) bool {
 		f.Counts = make(map[string]int)
 	}
 	f.Counts[reason]++
-	if reason == "local" && f.Mode == "prune" {
+	if reason == "independent" && f.Mode == "prune" {
 		f.reject(key)
 		return true
 	}
@@ -59,7 +59,7 @@ func (f *entryFilter) log(id uint32, test, phase string) {
 	}
 	pruned := 0
 	if f.Mode == "prune" {
-		pruned = f.Counts["local"]
+		pruned = f.Counts["independent"]
 	}
 	fmt.Printf("[GLOBAL_SSA] session=%d test=%q phase=%s mode=%s digest=%s raw=%d kept=%d pruned=%d reasons=%v\n", id, test, phase, f.Mode, f.Digest, total, total-pruned, pruned, f.Counts)
 }

@@ -188,7 +188,7 @@ func TestDefaultSSAFilter(t *testing.T) {
 	p, _ := globalExample(t)
 	pair := globalEntry(p["D"], p["I"])
 	idx := &analysis.Index{Sites: map[uint64]*analysis.Summary{
-		p["D"].Site(): {Local: true},
+		p["D"].Site(): {},
 		p["I"].Site(): {},
 	}}
 	cfg := DefaultConfig()
@@ -215,7 +215,7 @@ func TestDefaultSSAFilter(t *testing.T) {
 func TestEntryFiltersResume(t *testing.T) {
 	p, _ := globalExample(t)
 	d, h, i, c := p["D"], p["H"], p["I"], p["C"]
-	idx := &analysis.Index{Digest: "manifest", Sites: map[uint64]*analysis.Summary{d.Site(): {}, i.Site(): {}, c.Site(): {Local: true}}}
+	idx := &analysis.Index{Digest: "manifest", Sites: map[uint64]*analysis.Summary{d.Site(): {Writes: analysis.Set{"x": true}}, i.Site(): {Reads: analysis.Set{"x": true}}, c.Site(): {}}}
 	cfg := &Config{SSAMode: "prune", SSAIndex: idx, TimeoutPolicy: "prune"}
 	s := newGlobalSearch(t.Context())
 	s.configure(cfg)
@@ -225,7 +225,7 @@ func TestEntryFiltersResume(t *testing.T) {
 	s.products[overlapEntries] = []instanceProduct{{left: product.left, right: product.right[:1]}}
 	s.products[structuralEntries] = []instanceProduct{product}
 	s.refill(overlapEntries)
-	if len(s.known) != 0 || s.filter.Counts["local"] != 1 {
+	if len(s.known) != 0 || s.filter.Counts["independent"] != 1 {
 		t.Fatal("overlap bypassed filter")
 	}
 	completion := freezeGlobalCompletion(s, nil, "test", 0)
@@ -244,7 +244,7 @@ func TestEntryFiltersResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := restored.dispatch(t.Context())
-	if len(got) != 1 || got[0] != globalEntry(d, h) || restored.timeoutPruned != 1 || restored.filter.Counts["local"] != 1 || restored.filter.Counts["missing"] != 1 {
+	if len(got) != 1 || got[0] != globalEntry(d, h) || restored.timeoutPruned != 1 || restored.filter.Counts["independent"] != 1 || restored.filter.Counts["missing"] != 1 {
 		t.Fatalf("wrong resumed candidates: %v %+v", got, restored)
 	}
 	s = newGlobalSearch(t.Context())
@@ -252,7 +252,7 @@ func TestEntryFiltersResume(t *testing.T) {
 	s.configure(cfg)
 	s.products[structuralEntries] = []instanceProduct{product}
 	s.refill(structuralEntries)
-	if len(s.known) != 3 || s.filter.Counts["local"] != 1 {
+	if len(s.known) != 3 || s.filter.Counts["independent"] != 1 {
 		t.Fatal("record mode pruned")
 	}
 	if s.filter.skip(globalAfter(p["Test"], p["A"], c)) {

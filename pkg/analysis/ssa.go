@@ -81,7 +81,7 @@ func (m *Manifest) analyzeModule(dir string) error {
 			for _, ins := range block.Instrs {
 				if launch, ok := ins.(*ssa.Go); ok {
 					a.remaining = 10000
-					a.launch(launch, nil)
+					a.launch(launch)
 				}
 			}
 		}
@@ -206,52 +206,84 @@ func (a *analyzer) contents(v ssa.Value, env bindings, depth int) Set {
 	return out
 }
 
-func (a *analyzer) launch(g *ssa.Go, env bindings) *Summary {
-	t := a.call(g.Common(), env)
+func (a *analyzer) launch(g *ssa.Go) {
+	t := a.call(g.Common(), nil)
 	if key := a.position(g.Pos()); key != "" {
 		if a.manifest.Sites[key] == nil {
 			a.manifest.Sites[key] = newSummary()
 		}
-		a.manifest.Sites[key].merge(t, false)
+		a.manifest.Sites[key].merge(t)
 	}
-	return t
 }
 
 func uncertain(reason string) *Summary {
 	s := newSummary()
-	s.Local = false
 	s.Unknown[reason] = true
 	return s
+}
+
+// Only model operations whose user-memory effects are known. In particular,
+// sync.Map, Pool and WaitGroup.Go must not inherit a package-wide exemption.
+func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *Summary {
+	if fn.Pkg == nil || len(c.Args) == 0 {
+		return uncertain("external:" + fn.String())
+	}
+	s := newSummary()
+	switch fn.Pkg.Pkg.Path() {
+	case "sync":
+		switch fn.String() {
+		case "(*sync.Mutex).Lock", "(*sync.Mutex).Unlock", "(*sync.Mutex).TryLock",
+			"(*sync.RWMutex).Lock", "(*sync.RWMutex).Unlock", "(*sync.RWMutex).TryLock",
+			"(*sync.RWMutex).RLock", "(*sync.RWMutex).RUnlock", "(*sync.RWMutex).TryRLock",
+			"(*sync.WaitGroup).Add", "(*sync.WaitGroup).Done", "(*sync.WaitGroup).Wait":
+			return s
+		case "(*sync.Once).Do":
+			if len(c.Args) == 2 {
+				return a.call(&ssa.CallCommon{Value: c.Args[1]}, env)
+			}
+		}
+	case "sync/atomic":
+		name := fn.Name()
+		switch {
+		case strings.HasPrefix(name, "Load"):
+			a.access(s, c.Args[0], env, s.Reads)
+		case strings.HasPrefix(name, "Store"):
+			a.access(s, c.Args[0], env, s.Writes)
+		case strings.HasPrefix(name, "Add"), strings.HasPrefix(name, "Swap"),
+			strings.HasPrefix(name, "CompareAndSwap"), strings.HasPrefix(name, "And"), strings.HasPrefix(name, "Or"):
+			a.access(s, c.Args[0], env, s.Reads)
+			a.access(s, c.Args[0], env, s.Writes)
+		default:
+			return uncertain("external:" + fn.String())
+		}
+		return s
+	}
+	return uncertain("external:" + fn.String())
 }
 
 func (a *analyzer) call(c *ssa.CallCommon, parent bindings) *Summary {
 	fn := c.StaticCallee()
 	if fn == nil {
-		if builtin, ok := c.Value.(*ssa.Builtin); ok && builtin.Name() == "close" {
-			s := newSummary()
-			s.Sync["close"] = true
-			a.access(s, c.Args[0], parent, s.Sync)
-			return s
+		if builtin, ok := c.Value.(*ssa.Builtin); ok {
+			switch builtin.Name() {
+			case "close", "cap", "min", "max", "complex", "real", "imag", "recover":
+				return newSummary()
+			case "len":
+				s := newSummary()
+				if _, ok := c.Args[0].Type().Underlying().(*types.Map); ok {
+					a.access(s, c.Args[0], parent, s.Reads)
+				}
+				return s
+			case "delete", "clear":
+				s := newSummary()
+				a.access(s, c.Args[0], parent, s.Writes)
+				return s
+			}
 		}
 		return uncertain("dynamic-or-builtin:" + c.Value.Name())
 	}
 	if len(fn.Blocks) == 0 {
-		path := ""
-		if fn.Pkg != nil {
-			path = fn.Pkg.Pkg.Path()
-		}
-		if path == "sync" || path == "sync/atomic" {
-			s := newSummary()
-			s.Local = false
-			s.Sync[fn.String()] = true
-			if len(c.Args) > 0 {
-				a.access(s, c.Args[0], parent, s.Sync)
-			}
-			// e.g. Once.Do and Pool.Get may invoke user code.
-			s.Unknown["external:"+fn.String()] = true
-			return s
-		}
-		return uncertain("external:" + fn.String())
+		return a.external(fn, c, parent)
 	}
 	if a.active[fn] || len(a.active) >= 48 || a.remaining <= 0 {
 		return uncertain("recursion-or-budget")
@@ -296,7 +328,6 @@ func (a *analyzer) call(c *ssa.CallCommon, parent bindings) *Summary {
 }
 
 func (a *analyzer) access(s *Summary, v ssa.Value, env bindings, dst Set) {
-	s.Local = false
 	for loc := range a.locations(v, env, 0) {
 		if loc == "" {
 			s.Unknown["unresolved:"+v.Name()] = true
@@ -309,72 +340,46 @@ func (a *analyzer) access(s *Summary, v ssa.Value, env bindings, dst Set) {
 func (a *analyzer) body(fn *ssa.Function, env bindings) *Summary {
 	s := newSummary()
 	for _, b := range fn.Blocks {
-		for _, next := range b.Succs {
-			if next.Index <= b.Index {
-				s.Unknown["possible-loop"] = true
-			}
-		}
 		for _, ins := range b.Instrs {
 			a.remaining--
 			if a.remaining < 0 {
-				s.merge(uncertain("budget"), false)
+				s.Unknown["budget"] = true
 				return s
 			}
 			switch x := ins.(type) {
 			case *ssa.Go:
-				s.merge(a.launch(x, env), true)
+				// The module traversal analyzes each launch with its own budget.
+				// Argument evaluation is already represented in this body.
 			case ssa.CallInstruction:
-				s.merge(a.call(x.Common(), env), false)
+				s.merge(a.call(x.Common(), env))
 			case *ssa.Store:
 				a.access(s, x.Addr, env, s.Writes)
 			case *ssa.UnOp:
-				switch x.Op {
-				case token.MUL:
+				if x.Op == token.MUL {
 					a.access(s, x.X, env, s.Reads)
-				case token.ARROW:
-					s.Sync["receive"] = true
-					a.access(s, x.X, env, s.Sync)
-				case token.SUB, token.NOT, token.XOR:
-				default:
-					s.Unknown[x.Op.String()] = true
 				}
 			case *ssa.MapUpdate:
 				a.access(s, x.Map, env, s.Writes)
 			case *ssa.Lookup:
 				a.access(s, x.X, env, s.Reads)
 			case *ssa.Range:
-				a.access(s, x.X, env, s.Reads)
-			case *ssa.Send:
-				s.Sync["send"] = true
-				a.access(s, x.Chan, env, s.Sync)
-			case *ssa.Select:
-				s.Sync["select"] = true
-				for _, state := range x.States {
-					a.access(s, state.Chan, env, s.Sync)
+				if _, ok := x.X.Type().Underlying().(*types.Map); ok {
+					a.access(s, x.X, env, s.Reads)
 				}
-			case *ssa.BinOp:
-				switch x.Op {
-				case token.QUO, token.REM, token.SHL, token.SHR:
-					s.Unknown["potential-panic"] = true
-				case token.EQL, token.NEQ:
-					if _, ok := x.X.Type().Underlying().(*types.Basic); !ok {
-						s.Unknown["comparison"] = true
-					}
+			case *ssa.Index:
+				if _, ok := x.X.Type().Underlying().(*types.Slice); ok {
+					a.access(s, x.X, env, s.Reads)
 				}
-			case *ssa.Jump, *ssa.If, *ssa.Return, *ssa.Phi, *ssa.Extract, *ssa.RunDefers, *ssa.DebugRef:
-			case *ssa.Alloc, *ssa.MakeClosure, *ssa.Field, *ssa.FieldAddr, *ssa.ChangeType:
-				s.Local = false
-			case *ssa.IndexAddr, *ssa.Index, *ssa.Slice, *ssa.MakeSlice, *ssa.MakeChan, *ssa.MakeMap:
-				s.Unknown["bounds-or-allocation"] = true
+			case *ssa.Send, *ssa.Select, *ssa.BinOp, *ssa.Panic,
+				*ssa.Jump, *ssa.If, *ssa.Return, *ssa.Phi, *ssa.Extract, *ssa.RunDefers, *ssa.DebugRef,
+				*ssa.Alloc, *ssa.MakeClosure, *ssa.Field, *ssa.FieldAddr, *ssa.ChangeType,
+				*ssa.IndexAddr, *ssa.Slice, *ssa.MakeSlice, *ssa.MakeChan, *ssa.MakeMap,
+				*ssa.MakeInterface, *ssa.ChangeInterface, *ssa.TypeAssert, *ssa.Next:
+				// No additional direct user-memory access beyond the operands.
 			default:
 				s.Unknown[fmt.Sprintf("%T", ins)] = true
 			}
 		}
-	}
-	maps.Copy(s.TreeReads, s.Reads)
-	maps.Copy(s.TreeWrites, s.Writes)
-	if len(s.Unknown)+len(s.Sync) > 0 {
-		s.Local = false
 	}
 	return s
 }
