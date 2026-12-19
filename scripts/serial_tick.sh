@@ -24,6 +24,7 @@ if ! require_roots; then
     exit 1
 fi
 
+check_queue_state || exit 1
 mkdir -p "$EXP_ROOT/state" "$EXP_ROOT/logs"
 status_log="$EXP_ROOT/logs/tick.log"
 
@@ -102,7 +103,7 @@ else
     echo "ACTION KEEP (chain already running; unit=$unit_active, fuzz_process=$fuzz_alive)"
 fi
 
-echo "CURRENT_STEP $cur_step granularity=$(granularity_of "$cur_mode") copy=$RESOLVED_COPY"
+echo "CURRENT_STEP $cur_step granularity=goroutine copy=$RESOLVED_COPY"
 echo "PENDING_STEPS ${PENDING[*]:-none}"
 
 out_dir="$RESOLVED_COPY/gopieRes"

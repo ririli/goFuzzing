@@ -50,6 +50,38 @@ func globalExample(t *testing.T) (map[string]aftergo.Path, instanceTree) {
 	return paths, newInstanceTree(t.Context(), edges, traces)
 }
 
+func TestGlobalNeighborKeepsOneEndpoint(t *testing.T) {
+	paths, tree := globalExample(t)
+	s := newGlobalSearch(t.Context())
+	s.observe(tree, nil, true)
+	old := globalEntry(paths["D"], paths["H"])
+	source := &globalCandidate{pair: old, waiter: firstSide, stableDirection: true}
+	if old.first.path != paths["D"] {
+		source.waiter = secondSide
+	}
+	s.retired = []*globalCandidate{source}
+	for _, left := range []string{"D", "A", "F", "G", "E"} {
+		for _, right := range []string{"H", "B", "K", "N", "I"} {
+			want := 1.0
+			switch left + right {
+			case "DK", "DN":
+				want = 0.75
+			case "DI", "AH", "EH":
+				want = 0.90
+			}
+			if got := s.neighborWeight(globalEntry(paths[left], paths[right])); got != want {
+				t.Errorf("(%s,%s): got %v, want %v", left, right, got, want)
+			}
+		}
+	}
+
+	source.pair = globalAfter(paths["B"], paths["H"], paths["W"])
+	source.waiter = secondSide
+	if got := s.neighborWeight(globalAfter(paths["B"], paths["I"], paths["N"])); got != 1 {
+		t.Errorf("both AfterGo and entry changed: got %v, want 1", got)
+	}
+}
+
 func TestGlobalCandidatesFromOneWitness(t *testing.T) {
 	paths, tree := globalExample(t)
 	search := newGlobalSearch(t.Context())
@@ -92,11 +124,11 @@ func TestGlobalCandidatesNeverCombineSeparateWitnesses(t *testing.T) {
 		{Parent: 1, Child: 2, Site: a.Site(), Seq: a.Seq(), Path: a},
 		{Parent: 1, Child: 3, Site: c.Site(), Seq: c.Seq(), Path: c},
 	}, nil)
-	search.observe(tree, []feedback.ConcurrencyPair{sameSite}, false)
+	search.observe(tree, []*feedback.GortPairInfo{sameSite}, false)
 	if got := search.prior(globalEntry(a, c)); got != 1.0 {
 		t.Fatalf("directed run set the prior to %v", got)
 	}
-	search.observe(tree, []feedback.ConcurrencyPair{sameSite}, true)
+	search.observe(tree, []*feedback.GortPairInfo{sameSite}, true)
 	_, input := search.dispatch(1, t.Name())
 	if len(input.Entries) != 1 || input.Entries[0] != aftergo.NewEntryTarget(a, c) {
 		t.Fatalf("same-site distinct instances with overlap did not rank first: %v", input)
@@ -126,7 +158,7 @@ func TestGlobalBatchRejectsCreationCycles(t *testing.T) {
 
 func TestGlobalExplorationAlternatesTargetKinds(t *testing.T) {
 	_, tree := globalExample(t)
-	var overlaps []feedback.ConcurrencyPair
+	var overlaps []*feedback.GortPairInfo
 	for a := range tree.edges {
 		for b := range tree.edges {
 			if a < b {

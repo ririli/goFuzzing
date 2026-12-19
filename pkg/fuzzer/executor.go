@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -52,11 +51,8 @@ type Input struct {
 	groupCheck     bool
 	groupRepeat    int
 	spawnTrace     bool
-	//
-	pairInput *PairInput              // 统一的并发对输入（goroutine或函数模式）
-	gortPair  *feedback.InputGortPair // 已废弃，保留用于兼容
-	funcPair  *feedback.InputPair     // 已废弃，保留用于兼容
-	tryOpPair *feedback.InputOpPair
+	pairInput      *PairInput
+	tryOpPair      *feedback.InputOpPair
 }
 
 // 复用缓冲区的全局池（按需调整初始容量）
@@ -223,12 +219,4 @@ func testProcessAborted(err error) bool {
 	// testing.M.Run returns 1 for test failures and race reports. An
 	// unhandled panic or an external kill interrupts the normal test exit.
 	return !errors.As(err, &exit) || exit.ExitCode() != 1
-}
-
-func streamProcess(reader io.Reader, buf *bytes.Buffer, done chan struct{}) {
-	defer close(done)
-	_, _ = io.Copy(buf, reader)
-	if buf.Len() > 0 && buf.Bytes()[buf.Len()-1] != '\n' {
-		buf.WriteByte('\n')
-	}
 }

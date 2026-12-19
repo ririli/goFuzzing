@@ -21,10 +21,6 @@ var (
 type ChRecPass struct {
 }
 
-func RunChannelPass(in, out string) error {
-	return runFilePass(&ChRecPass{}, in, out)
-}
-
 func (p *ChRecPass) Before(iCtx *inst.InstContext) {
 	iCtx.SetMetadata(ChannelNeedInst, false)
 }
@@ -52,7 +48,6 @@ func (p *ChRecPass) GetPreApply(iCtx *inst.InstContext) func(*astutil.Cursor) bo
 		// channel send（发送）操作
 		case *ast.SendStmt:
 			id := iCtx.GetNewOpId()
-			Add(concrete.Pos(), id)
 
 			// 引入临时变量，避免 channel 表达式被双重求值
 			tmpIdent := &ast.Ident{Name: fmt.Sprintf("_ch_%d", id)}
@@ -78,7 +73,7 @@ func (p *ChRecPass) GetPreApply(iCtx *inst.InstContext) func(*astutil.Cursor) bo
 					// channel close（关闭）操作
 					if funcIdent.Name == "close" {
 						id := iCtx.GetNewOpId()
-						Add(concrete.Pos(), id)
+
 						args := callExpr.Args
 						if len(args) == 1 {
 							// 引入临时变量，不再限制 channel 表达式类型
@@ -108,7 +103,7 @@ func (p *ChRecPass) GetPreApply(iCtx *inst.InstContext) func(*astutil.Cursor) bo
 				// channel close（关闭）操作
 				if funcIdent.Name == "close" {
 					id := iCtx.GetNewOpId()
-					Add(concrete.Pos(), id)
+
 					args := callExpr.Args
 					if len(args) == 1 {
 						// 临时变量在 defer 外部求值，保证求值时机与原 defer 参数语义一致

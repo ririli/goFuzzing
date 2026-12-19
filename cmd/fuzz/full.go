@@ -10,11 +10,12 @@ import (
 	"time"
 	"toolkit/cmd"
 	"toolkit/internal/inference"
+	"toolkit/pkg/analysis"
 	"toolkit/pkg/bug"
 	"toolkit/pkg/fuzzer"
 )
 
-func Full(path string, llevel string, feature string, seed int64, maxworker int, timeout, rtimeout, fuzztime int, granularity string, outDir string, testGroup *string, testFilter string, repeat int, disabled inference.Disabled, noEntryReduction, resume bool) error {
+func Full(path string, llevel string, feature string, seed int64, maxworker int, timeout, rtimeout, fuzztime int, outDir string, testGroup *string, testFilter string, repeat int, disabled inference.Disabled, noEntryReduction, resume bool) error {
 	if timeout == 0 {
 		timeout = 30
 	}
@@ -26,7 +27,6 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 	}
 	var groupTasks []string
 	var groupEntry, groupMembers string
-	mode := fuzzer.ParseGranularity(granularity)
 	if testGroup != nil {
 		if timeout < 0 {
 			return fmt.Errorf("--test-group requires a positive execution timeout")
@@ -36,7 +36,7 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 		if err != nil {
 			return err
 		}
-		groupTasks, groupEntry, groupMembers, err = planTestGroup(path, *testGroup, mode, timeout, repeat)
+		groupTasks, groupEntry, groupMembers, err = planTestGroup(path, *testGroup, timeout, repeat)
 		if err != nil {
 			return err
 		}
@@ -111,8 +111,9 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 		}
 	}
 
+	indexes := make(map[string]*analysis.Index)
 	checkpointDirs := make(map[string]string)
-	if mode == fuzzer.ModeGoroutine && feature != "mu" && feature != "nosched" {
+	if feature != "mu" && feature != "nosched" {
 		for bin := range bin2tests {
 			abs, err := filepath.Abs(bin)
 			if err != nil {
@@ -126,6 +127,11 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 			// that produced the original trace.
 			key := fmt.Sprintf("%q %d %d %q %d %d %d %q %t", abs, info.Size(), info.ModTime().UnixNano(),
 				feature, seed, timeout, rtimeout, disabled.String(), noEntryReduction)
+			indexes[bin] = loadIndex(bin)
+			key += fmt.Sprintf(" policy-v2 %q %q", opts.TimeoutPolicy, opts.SSAMode)
+			if indexes[bin] != nil {
+				key += " " + indexes[bin].Digest
+			}
 			checkpointDirs[bin] = filepath.Join(outDir, ".done", ".first-dispatch", fmt.Sprintf("%x", sha256.Sum256([]byte(key))))
 		}
 	}
@@ -139,6 +145,7 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 				// 共享 bugset
 				//cfg.BugSet = bugset
 				cfg.Bin = bin
+				cfg.TimeoutPolicy, cfg.SSAMode, cfg.SSAIndex = opts.TimeoutPolicy, opts.SSAMode, indexes[bin]
 				cfg.Fn = test
 				if test == groupEntry {
 					cfg.GroupMembers = groupMembers
@@ -154,7 +161,6 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 				cfg.LogLevel = llevel
 				cfg.DisabledInference = disabled
 				cfg.DisableEntryReduction = noEntryReduction
-				cfg.Granularity = mode
 				cfg.SharedBugs = sharedBugs
 				if feature == "mu" {
 					cfg.UseMutate = false

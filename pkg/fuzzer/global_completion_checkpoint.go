@@ -10,7 +10,7 @@ import (
 	"toolkit/internal/aftergo"
 )
 
-const completionCheckpointVersion = 1
+const completionCheckpointVersion = 2
 
 type checkpointPoint struct {
 	Path aftergo.Path
@@ -53,6 +53,10 @@ type checkpointProduct struct {
 }
 
 type completionCheckpoint struct {
+	Filter                           entryFilter
+	TimeoutPolicy                    string
+	TimeoutPruned                    int
+	Graph                            timeoutGraph
 	Version                          int
 	MainReason                       string
 	MainRuns                         int32
@@ -68,13 +72,18 @@ type completionCheckpoint struct {
 
 func (c *globalCompletion) save(path string) error {
 	state := completionCheckpoint{
+		Filter: c.filter, TimeoutPolicy: c.timeoutPolicy, TimeoutPruned: c.timeoutPruned, Graph: c.graph,
 		Version: completionCheckpointVersion, MainReason: c.mainReason, MainRuns: c.mainRuns,
 		MainHits: c.mainHits, MainSent: c.mainSent, Runs: c.runs, Started: c.started, Hits: c.hits,
 		Timeouts: c.timeouts, Unmatched: c.unmatched, Interrupted: c.interrupted, Witnesses: c.witnesses,
 		Elapsed:  c.elapsed,
 		Complete: c.exhausted(),
 	}
-	if !state.Complete {
+	if state.Complete {
+		// A completed checkpoint needs counts and identity only.
+		state.Filter.Rejected = nil
+		state.Graph = timeoutGraph{}
+	} else {
 		state.Seen = make(map[checkpointPair]bool, len(c.seen))
 		for pair, started := range c.seen {
 			state.Seen[checkpointPair{savePoint(pair.first), savePoint(pair.second)}] = started
@@ -123,6 +132,7 @@ func loadGlobalCompletion(path string) (*globalCompletion, error) {
 		return nil, fmt.Errorf("unsupported coverage checkpoint version %d", state.Version)
 	}
 	c := &globalCompletion{
+		filter: state.Filter, timeoutPolicy: state.TimeoutPolicy, timeoutPruned: state.TimeoutPruned, graph: state.Graph,
 		mainReason: state.MainReason, mainRuns: state.MainRuns, mainHits: state.MainHits, mainSent: state.MainSent,
 		runs: state.Runs, started: state.Started, hits: state.Hits, timeouts: state.Timeouts, unmatched: state.Unmatched,
 		interrupted: state.Interrupted, elapsed: state.Elapsed, witnesses: state.Witnesses,
@@ -154,4 +164,12 @@ func loadGlobalCompletion(path string) (*globalCompletion, error) {
 		return nil, fmt.Errorf("invalid coverage checkpoint completion status")
 	}
 	return c, nil
+}
+
+func (c *globalCompletion) attach(s *globalSearch) error {
+	if c.timeoutPolicy != s.timeoutPolicy || c.filter.Mode != s.filter.Mode || c.filter.Digest != s.filter.Digest {
+		return fmt.Errorf("coverage policy or SSA manifest changed")
+	}
+	c.filter.index = s.filter.index
+	return nil
 }

@@ -14,7 +14,7 @@ func testArgs(entry string) []string {
 	return []string{"-test.v", "-test.run", "^" + regexp.QuoteMeta(entry) + "$"}
 }
 
-func CheckTestGroup(bin, entry, members string, mode GranularityMode, timeout, repeat int) error {
+func CheckTestGroup(bin, entry, members string, timeout, repeat int) error {
 	e := Executor{}
 	out := e.Run(Input{cmd: bin, args: testArgs(entry), timeout: timeout, groupMembers: members, groupCheck: true, groupRepeat: repeat})
 	if out.Err != nil {
@@ -23,8 +23,8 @@ func CheckTestGroup(bin, entry, members string, mode GranularityMode, timeout, r
 	for _, line := range strings.Split(out.O, "\n") {
 		if actual, ok := strings.CutPrefix(strings.TrimSpace(line), testgroup.ReadyPrefix); ok {
 			actual, supportsReplay := strings.CutSuffix(actual, testgroup.RepeatReadySuffix)
-			if actual != string(mode) {
-				return fmt.Errorf("test group in %s was built for %s, requested %s", bin, actual, mode)
+			if actual != "goroutine" {
+				return fmt.Errorf("test group in %s was built for %s, requested goroutine", bin, actual)
 			}
 			if repeat > 1 && !supportsReplay {
 				return fmt.Errorf("%s does not support --test-repeat; rebuild the test binary with the current toolkit", bin)

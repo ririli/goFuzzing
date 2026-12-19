@@ -3,7 +3,6 @@ package goroutine
 import (
 	"os"
 	"sync"
-	"time"
 	"toolkit/pkg/utils/goid"
 )
 
@@ -83,14 +82,4 @@ func Exit(gid uint64) {
 	}
 	gidMap.Delete(getCurrentGoroutineID())
 	tracker.ExitGoroutine(gid)
-}
-
-// PrintRecords 打印所有goroutine实例的追踪记录（含父子关系）
-// 用于调试时查看完整的goroutine生命周期数据
-func PrintRecords() {
-	if skipRecord {
-		return
-	}
-	time.Sleep(500 * time.Millisecond) // 等待子goroutine执行完毕
-	tracker.PrintGoroutineRecords()
 }

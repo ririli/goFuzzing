@@ -40,6 +40,7 @@ var (
 )
 
 type GoroutinePass struct {
+	EmitSites      bool
 	DisableAfterGo bool
 	sites          map[*ast.GoStmt]uint64
 	names          map[string]bool
@@ -84,7 +85,10 @@ func (p *GoroutinePass) GetPreApply(iCtx *inst.InstContext) func(*astutil.Cursor
 		switch concrete := c.Node().(type) {
 		case *ast.GoStmt:
 			id := iCtx.GetNewOpId()
-			Add(concrete.Pos(), id) // 注册goroutine ID到全局map（供其他pass查找）
+			if p.EmitSites {
+				fmt.Printf("[SSA_SITE] %d %d\n", iCtx.FS.PositionFor(concrete.Go, false).Offset, id)
+			}
+
 			if !p.DisableAfterGo {
 				p.sites[concrete] = id
 				return true

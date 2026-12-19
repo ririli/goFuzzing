@@ -18,8 +18,6 @@ const (
 	GChild
 	GSibling
 	GSiblingAll
-	FCaller
-	FCallee
 )
 
 var rules = [...]struct {
@@ -30,8 +28,6 @@ var rules = [...]struct {
 	{"g-child", GChild},
 	{"g-sibling", GSibling},
 	{"g-sibling-all", GSiblingAll},
-	{"f-caller", FCaller},
-	{"f-callee", FCallee},
 }
 
 func (r Rule) String() string {
@@ -66,7 +62,7 @@ func Parse(list string) (Disabled, error) {
 		}
 		if rule == 0 {
 			return 0, fmt.Errorf("unknown inference rule %q (allowed: %s)", name,
-				Disabled(GParent|GChild|GSibling|GSiblingAll|FCaller|FCallee).String())
+				Disabled(GParent|GChild|GSibling|GSiblingAll).String())
 		}
 		disabled |= Disabled(rule)
 	}

@@ -110,7 +110,7 @@ func TestSemantics(check *testing.T) {
 	inst.RunPass(&passes.ChRecPass{}, ctx)
 	inst.RunPass(&passes.SelectPass{}, ctx)
 	inst.RunPass(&passes.WgPass{}, ctx)
-	inst.RunPass(&passes.TestPass{Granularity: "goroutine"}, ctx)
+	inst.RunPass(&passes.TestPass{}, ctx)
 	if err := inst.DumpAstFile(ctx.FS, ctx.AstFile, file); err != nil {
 		t.Fatal(err)
 	}

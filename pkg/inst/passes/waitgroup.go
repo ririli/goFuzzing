@@ -94,7 +94,7 @@ func (p *WgPass) GetPreApply(iCtx *inst.InstContext) func(*astutil.Cursor) bool 
 			}
 
 			id := iCtx.GetNewOpId()
-			Add(concrete.Pos(), id)
+
 			wg := selectorExpr.X
 			tmp := ast.NewIdent(fmt.Sprintf("_wg_%d", id))
 			c.InsertBefore(&ast.AssignStmt{Tok: token.DEFINE, Lhs: []ast.Expr{tmp}, Rhs: []ast.Expr{wgReceiverArg(iCtx, wg, wg)}})
@@ -127,7 +127,6 @@ func (p *WgPass) GetPreApply(iCtx *inst.InstContext) func(*astutil.Cursor) bool 
 			}
 
 			id := iCtx.GetNewOpId()
-			Add(concrete.Pos(), id)
 
 			// 提取 receiver 到临时变量（defer 注册时求值，避免闭包延迟求值）。
 			// sync.WaitGroup 禁止值拷贝（go vet copylocks）：

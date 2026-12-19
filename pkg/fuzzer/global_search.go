@@ -31,12 +31,12 @@ type globalCandidate struct {
 	noSignal        int
 	waiter          waitingSide
 	stableDirection bool
+	hinted, changed bool
 }
 
 type globalAssignment struct {
-	target   *globalCandidate
-	waitMS   int
-	neighbor float64
+	rankedGlobalCandidate
+	waitMS int
 }
 
 type globalBatch struct {
@@ -69,6 +69,10 @@ func (s *globalStats) record(status string, micros int64) {
 type globalSearch struct {
 	sessionWork
 	coverage        *pairCoverage
+	timeoutPolicy   string
+	graph           timeoutGraph
+	timeoutStats    timeoutStats
+	filter          entryFilter
 	traces          map[[32]byte]bool
 	hookNeighbors   map[[2]instancePoint]bool
 	overlapEvidence map[overlapEvidenceKey]bool
@@ -95,7 +99,7 @@ type globalSearch struct {
 
 func newGlobalSearch(ctx context.Context) *globalSearch {
 	return &globalSearch{
-		sessionWork: sessionWork{ctx: ctx}, capacity: 1,
+		timeoutPolicy: "downweight", sessionWork: sessionWork{ctx: ctx}, capacity: 1,
 		traces: make(map[[32]byte]bool), hookNeighbors: make(map[[2]instancePoint]bool),
 		overlapEvidence: make(map[overlapEvidenceKey]bool), overlaps: make(map[pairIDs][]overlapWitness),
 		known: make(map[instancePair]bool), pending: make(map[*globalCandidate]bool),
@@ -120,6 +124,9 @@ func (s *globalSearch) nextCandidate(lane globalLane) *globalCandidate {
 		if s.known[pair] || !pair.valid() {
 			continue
 		}
+		if s.filter.skip(pair) {
+			continue
+		}
 		target := &globalCandidate{pair: pair, lane: lane, order: uint64(len(s.known))}
 		s.known[pair] = true
 		s.pending[target] = true
@@ -131,16 +138,43 @@ func (s *globalSearch) nextCandidate(lane globalLane) *globalCandidate {
 }
 
 type rankedGlobalCandidate struct {
-	target   *globalCandidate
-	score    float64
-	neighbor float64
+	target           *globalCandidate
+	score            float64
+	neighbor         float64
+	original, factor float64
+	hint             timeoutHint
+	firstTry, pruned bool
 }
 
 func (s *globalSearch) rank(target *globalCandidate) rankedGlobalCandidate {
 	neighbor := s.neighborWeight(target.pair)
-	score := s.prior(target.pair) * math.Pow(0.8, float64(target.timeouts)) *
-		math.Pow(0.9, float64(target.noSignal)) * neighbor
-	return rankedGlobalCandidate{target, score, neighbor}
+	base := s.prior(target.pair) * math.Pow(0.8, float64(target.timeouts)) * math.Pow(0.9, float64(target.noSignal))
+	r := rankedGlobalCandidate{target: target, neighbor: neighbor, score: base * neighbor, original: base * neighbor, factor: 1}
+	if s.rng != nil || s.timeoutPolicy == "off" {
+		return r
+	}
+	r.hint = s.graph.hint(target.pair)
+	if r.hint.side == 0 {
+		return r
+	}
+	r.pruned = s.timeoutPolicy == "prune"
+	if !target.hinted {
+		target.hinted = true
+		s.timeoutStats.hits++
+		if r.pruned {
+			s.timeoutStats.pruned++
+			fmt.Printf("[GLOBAL_TIMEOUT_PRUNE] input=%s direction=%d via=%q\n", target.pair.entryTarget(), r.hint.side, r.hint.via)
+		}
+	}
+	if !r.pruned {
+		r.factor = transitiveWeight
+		r.score = base * min(neighbor, r.factor)
+		if r.score < r.original && !target.changed {
+			target.changed = true
+			s.timeoutStats.changed++
+		}
+	}
+	return r
 }
 
 func (r rankedGlobalCandidate) outranks(other rankedGlobalCandidate) bool {
@@ -151,6 +185,13 @@ func (r rankedGlobalCandidate) outranks(other rankedGlobalCandidate) bool {
 func (s *globalSearch) choose(ranked *[]rankedGlobalCandidate, graph *instanceBatchGraph, firstTry, preferredKind bool) rankedGlobalCandidate {
 	var best rankedGlobalCandidate
 	consider := func(item rankedGlobalCandidate) {
+		if item.pruned {
+			return
+		}
+		if firstTry {
+			item.score = item.original
+			item.firstTry = true
+		}
 		target := item.target
 		if s.pending[target] && (!firstTry || target.attempts == 0) &&
 			(!preferredKind || (target.pair.first.seq != 0) == s.exploreAfterGo) &&
@@ -239,9 +280,12 @@ func (s *globalSearch) dispatch(sessionID uint32, test string) (*globalBatch, *P
 		delete(s.pending, target)
 		if target.attempts == 0 {
 			s.untried[target.lane]--
+			if target.pair.first.seq == 0 {
+				s.timeoutStats.entryFirst++
+			}
 		}
 		target.attempts++
-		batch.assignments = append(batch.assignments, globalAssignment{target: target, waitMS: waitMS, neighbor: item.neighbor})
+		batch.assignments = append(batch.assignments, globalAssignment{item, waitMS})
 		s.waitStats[target.timeouts].dispatched++
 		if item.neighbor < 1 {
 			s.reducedSent++
@@ -281,11 +325,8 @@ func (s *globalSearch) apply(run *RunContext, traceValid bool, sessionID uint32,
 	delete(s.inFlight, batch.id)
 	entries := make(map[aftergo.EntryTarget]globalFeedback, len(run.entryResults))
 	for _, event := range run.entryResults {
-		side := secondSide
-		if event.LeftInstance > 0 {
-			side = firstSide
-		}
-		entries[event.Target] = globalFeedback{event.Status, side, event.WaitMicros}
+		key, f := entryFeedback(event)
+		entries[key] = f
 	}
 	spawns := make(map[aftergo.Target]globalFeedback, len(run.spawnResults))
 	for _, event := range run.spawnResults {
@@ -316,6 +357,21 @@ func (s *globalSearch) apply(run *RunContext, traceValid bool, sessionID uint32,
 				outcome.status = aftergo.Unmatched
 			}
 		}
+		if pair.first.seq == 0 {
+			s.timeoutStats.waitMicros += outcome.waitMicros
+			if s.timeoutPolicy != "off" && s.rng == nil {
+				s.graph.observe(pair.entryTarget(), outcome)
+			}
+			if outcome.status == aftergo.Covered {
+				s.timeoutStats.entryCovered++
+				if assignment.hint.side != 0 {
+					s.timeoutStats.counterexamples++
+				}
+				if assignment.score < assignment.original {
+					s.timeoutStats.reducedCovered++
+				}
+			}
+		}
 		s.waitStats[target.timeouts].record(outcome.status, outcome.waitMicros)
 		s.batchStats[actual].record(outcome.status, outcome.waitMicros)
 		switch outcome.status {
@@ -336,7 +392,7 @@ func (s *globalSearch) apply(run *RunContext, traceValid bool, sessionID uint32,
 			target.noSignal = 0
 			target.timeouts++
 			if target.timeouts == len(s.waitStats) {
-				target.stableDirection = target.waiter == outcome.waiter
+				target.stableDirection = outcome.waiter != 0 && target.waiter == outcome.waiter
 				s.retired = append(s.retired, target)
 				if target.stableDirection {
 					s.stableRetired++
@@ -355,9 +411,9 @@ func (s *globalSearch) apply(run *RunContext, traceValid bool, sessionID uint32,
 		if outcome.status == aftergo.Timeout {
 			waiter = outcome.waiter
 		}
-		fmt.Printf("[GLOBAL_TARGET] session=%d test=%q execution=%d batch_id=%d actual=%d wait_ms=%d status=%s wait_us=%d process_ms=%d waiter=%d retired=%t neighbor=%.2f unique_covered=%d input=%s\n",
+		fmt.Printf("[GLOBAL_TARGET] session=%d test=%q execution=%d batch_id=%d actual=%d wait_ms=%d status=%s wait_us=%d process_ms=%d waiter=%d retired=%t neighbor=%.2f unique_covered=%d transitive=%d via=%q T=%.2f original=%.6f score=%.6f first_try_score=%t input=%s\n",
 			sessionID, test, execution, batch.id, actual, assignment.waitMS, outcome.status, outcome.waitMicros,
-			run.Out.Time.Milliseconds(), waiter, target.timeouts == len(s.waitStats), assignment.neighbor, s.uniqueCovered, identity)
+			run.Out.Time.Milliseconds(), waiter, target.timeouts == len(s.waitStats), assignment.neighbor, s.uniqueCovered, assignment.hint.side, assignment.hint.via, assignment.factor, assignment.original, assignment.score, assignment.firstTry, identity)
 	}
 	if !hit && run.outcome == executionCompleted && traceValid && actual == batch.capacity && batch.capacity == s.capacity && s.capacity < globalMaxBatch {
 		s.capacity *= 2
@@ -377,6 +433,8 @@ func traceReady(trace string) bool {
 }
 
 func (s *globalSearch) logSummary(sessionID uint32, test string) {
+	s.logEntryStats(sessionID, test)
+	s.filter.log(sessionID, test, "main")
 	fmt.Printf("[GLOBAL_SUMMARY] session=%d test=%q witnesses=%d materialized=%d unique_covered=%d retired_same=%d retired_flipped=%d reduced_dispatched=%d reduced_covered=%d trace_missing=%d capacity=%d\n",
 		sessionID, test, len(s.traces), len(s.known), s.uniqueCovered, s.stableRetired,
 		s.flippedRetired, s.reducedSent, s.reducedCovered, s.traceMissing, s.capacity)

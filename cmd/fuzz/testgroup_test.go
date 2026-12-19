@@ -45,7 +45,7 @@ func TestRepeatedTestGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, entry, members, err := planTestGroup(bin, "^TestGroup(Leader|Follower)$", fuzzer.ModeGoroutine, 10, 2)
+	_, entry, members, err := planTestGroup(bin, "^TestGroup(Leader|Follower)$", 10, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestPlanTestGroup(t *testing.T) {
 		t.Fatal("group entry discovered as an ordinary test")
 	}
 	pattern := "^TestGroup(Leader|Follower)$"
-	tasks, entry, members, err := planTestGroup(bin, pattern, fuzzer.ModeGoroutine, 10, 1)
+	tasks, entry, members, err := planTestGroup(bin, pattern, 10, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,15 +101,13 @@ func TestPlanTestGroup(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		pattern string
-		mode    fuzzer.GranularityMode
 		message string
 	}{
-		{"[", fuzzer.ModeGoroutine, "invalid --test-group"},
-		{"^TestGroupLeader$", fuzzer.ModeGoroutine, "at least two"},
-		{pattern, fuzzer.ModeFunction, "built for goroutine"},
+		{"[", "invalid --test-group"},
+		{"^TestGroupLeader$", "at least two"},
 	} {
-		if _, _, _, err := planTestGroup(bin, tc.pattern, tc.mode, 10, 1); err == nil || !strings.Contains(err.Error(), tc.message) {
-			t.Errorf("planTestGroup(%q, %s) = %v, want %q", tc.pattern, tc.mode, err, tc.message)
+		if _, _, _, err := planTestGroup(bin, tc.pattern, 10, 1); err == nil || !strings.Contains(err.Error(), tc.message) {
+			t.Errorf("planTestGroup(%q) = %v, want %q", tc.pattern, err, tc.message)
 		}
 	}
 	// Two fresh children must each close their own channel and run both members.
@@ -122,5 +120,20 @@ func TestPlanTestGroup(t *testing.T) {
 		if err != nil || strings.Count(string(out), testgroup.DonePrefix) != 1 || strings.Count(string(out), `"status":"pass"`) != 2 {
 			t.Fatalf("group execution = %v\n%s", err, out)
 		}
+	}
+}
+
+func TestLegacyGroupHandshake(t *testing.T) {
+	if os.Getenv("GOPIE_LEGACY_HANDSHAKE") == "1" {
+		fmt.Println(testgroup.ReadyPrefix + "function")
+		return
+	}
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOPIE_LEGACY_HANDSHAKE", "1")
+	if err := fuzzer.CheckTestGroup(bin, t.Name(), "[]", 10, 1); err == nil || !strings.Contains(err.Error(), "built for function") {
+		t.Fatalf("legacy group error: %v", err)
 	}
 }

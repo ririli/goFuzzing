@@ -2,8 +2,8 @@
 # 串行实验队列的配置与公共助手，被 prepare_copy.sh / serial_chain.sh / serial_tick.sh 共享。
 #
 # 口径（2026-09-30 与用户确认）：
-#   - 8 个项目全部纳入，小项目在前，grpc 垫后；每个项目先 goroutine(G) 后 function(F)。
-#   - G/F 副本一律从原始副本重新 cp -a；旧副本用 mv 留档，不做任何 rm -rf。
+#   - 8 个项目全部纳入，小项目在前，grpc 垫后；仅运行 goroutine (G)。
+#   - G 副本一律从原始副本重新 cp -a；旧副本用 mv 留档，不做任何 rm -rf。
 #   - 多 module 项目按「产品模块」口径：只移走没有测试包的嵌套 module，其余 module 都接线插桩。
 #   - 长跑被中断后按二进制续跑（run_full.sh --resume）。
 
@@ -24,15 +24,13 @@ SERIAL_TARGETS=(
     "PROMETHEUS:prometheus"
     "GRPC:grpc"
 )
-# 每个项目内部的颗粒度顺序
-SERIAL_MODES=(G F)
 
 # 统一时间参数（见 AGENTS.md 实验时间标准）
 RUN_TIMEOUT=500
 RUN_FUZZ_TIME=2400
 RUN_RECOVER_TIMEOUT=200
 
-# 需要从 G/F 副本物理移走的嵌套 module（实测测试包数为 0 或与并发实验无关）。
+# 需要从 G 副本物理移走的嵌套 module（实测测试包数为 0 或与并发实验无关）。
 # 只列出相对副本根的路径；移走的前提是该目录下确实有 go.mod。
 declare -A PRUNE_DIRS=(
     [websocket]=""
@@ -89,28 +87,11 @@ note() {
 # step_id <copy> <mode> -> websocketG
 step_id() { printf '%s%s' "$1" "$2"; }
 
-# granularity_of <mode> -> goroutine|function
-granularity_of() {
-    case "$1" in
-        G) echo goroutine ;;
-        F) echo function ;;
-        *) return 1 ;;
-    esac
-}
-
-# 校验模式字母
-mode_ok() {
-    case "$1" in
-        G | F) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
 # resolve_paths <project_dir> <copy> <mode>
 # 设置 RESOLVED_ORIG / RESOLVED_COPY；名字严格校验后才拼路径，任何一条不满足就返回非 0。
 resolve_paths() {
     local project_dir=$1 copy=$2 mode=$3
-    [[ "$mode" == "G" || "$mode" == "F" ]] || { echo "BAD MODE: $mode (expect G or F)" >&2; return 1; }
+    [[ "$mode" == "G" ]] || { echo "BAD MODE: $mode (expect G)" >&2; return 1; }
     [[ "$project_dir" =~ ^[A-Z0-9_]+$ ]] || { echo "BAD PROJECT_DIR: $project_dir" >&2; return 1; }
     [[ "$copy" =~ ^[a-z][a-z0-9_]*$ ]] || { echo "BAD COPY NAME: $copy" >&2; return 1; }
 
@@ -132,13 +113,21 @@ export_systemd_user_env() {
     export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR}/bus}"
 }
 
-# queue_steps：把 SERIAL_TARGETS x SERIAL_MODES 展开成 step 列表（队列顺序）
+
+# A partially prepared F stage needs the original two-mode runner.
+check_queue_state() {
+    local marker
+    for marker in "$EXP_ROOT"/state/*F.prepared; do
+        if [[ -f "$marker" && ! -f "${marker%.prepared}.done" ]]; then
+            echo "Unfinished F stage: $marker. Resume with its original GoPie version." >&2
+            return 1
+        fi
+    done
+}
+
 queue_steps() {
-    local target copy mode
+    local target
     for target in "${SERIAL_TARGETS[@]}"; do
-        copy=${target#*:}
-        for mode in "${SERIAL_MODES[@]}"; do
-            printf '%s:%s:%s\n' "${target%%:*}" "$copy" "$mode"
-        done
+        printf '%s:G\n' "$target"
     done
 }

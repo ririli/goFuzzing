@@ -15,7 +15,7 @@ import (
 	"toolkit/pkg/testgroup"
 )
 
-func planTestGroup(bin, pattern string, mode fuzzer.GranularityMode, timeout, repeat int) (tasks []string, entry, members string, err error) {
+func planTestGroup(bin, pattern string, timeout, repeat int) (tasks []string, entry, members string, err error) {
 	if !cmd.IsExecutable(bin) {
 		return nil, "", "", fmt.Errorf("--test-group requires --path to point to a single executable test binary: %s", bin)
 	}
@@ -61,7 +61,7 @@ func planTestGroup(bin, pattern string, mode fuzzer.GranularityMode, timeout, re
 		return nil, "", "", err
 	}
 	members = string(encoded)
-	if err := fuzzer.CheckTestGroup(bin, entry, members, mode, timeout, repeat); err != nil {
+	if err := fuzzer.CheckTestGroup(bin, entry, members, timeout, repeat); err != nil {
 		return nil, "", "", err
 	}
 	return append([]string{entry}, tasks...), entry, members, nil

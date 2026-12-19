@@ -93,15 +93,6 @@ func (p *pairCoverage) afterSite(target aftergo.Target) *targetCoverage {
 	return site
 }
 
-func (p *pairCoverage) generateAfter(target aftergo.Target, rule inference.Rule) {
-	if p == nil {
-		return
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.afterSite(target).generate(pairOrigin{rule, anchorRendezvous})
-}
-
 func (p *pairCoverage) generateGlobal(pair instancePair) {
 	if p == nil {
 		return
@@ -178,25 +169,22 @@ func readGortOrigins(ctx context.Context, trace string) map[pairIDs]inference.Ru
 	return result
 }
 
-func (p *pairCoverage) collect(ctx context.Context, pairs []feedback.ConcurrencyPair, mode GranularityMode, trace string, preExec bool) {
+func (p *pairCoverage) collect(ctx context.Context, pairs []*feedback.GortPairInfo, trace string, preExec bool) {
 	anchor := anchorObserved
 	if preExec {
 		anchor = anchorPreExec
 	}
-	var gortOrigins map[pairIDs]inference.Rule
-	if mode == ModeGoroutine {
-		gortOrigins = readGortOrigins(ctx, trace)
-	}
+	gortOrigins := readGortOrigins(ctx, trace)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, pair := range pairs {
 		if ctx.Err() != nil {
 			return
 		}
-		if pair.ID1() == 0 || pair.ID2() == 0 || !pair.GetObserved() {
+		if pair.Gid1 == 0 || pair.Gid2 == 0 || !pair.IsObserved {
 			continue
 		}
-		site := p.site(unorderedPairIDs(pair.ID1(), pair.ID2()))
+		site := p.site(unorderedPairIDs(pair.Gid1, pair.Gid2))
 		if site.overlaps == 0 {
 			site.first = anchor
 		}
@@ -206,16 +194,12 @@ func (p *pairCoverage) collect(ctx context.Context, pairs []feedback.Concurrency
 		if ctx.Err() != nil {
 			return
 		}
-		if pair.ID1() == 0 || pair.ID2() == 0 || pair.GetObserved() {
+		if pair.Gid1 == 0 || pair.Gid2 == 0 || pair.IsObserved {
 			continue
 		}
-		ids := unorderedPairIDs(pair.ID1(), pair.ID2())
+		ids := unorderedPairIDs(pair.Gid1, pair.Gid2)
 		site := p.site(ids)
 		if site.overlaps != 0 || site.hit {
-			continue
-		}
-		if mode == ModeFunction && pair.GetSource() == "inferred_adjacent" {
-			site.generate(pairOrigin{inference.FCaller, anchor})
 			continue
 		}
 		mask := gortOrigins[ids]
@@ -258,7 +242,7 @@ func (p *pairCoverage) recordRun(run *RunContext, signals []*feedback.CoverageSi
 		p.afterSite(result.Target).record(result.Status)
 	}
 	for _, pair := range run.In.pairInput.Pairs {
-		ids := unorderedPairIDs(pair.ID1(), pair.ID2())
+		ids := unorderedPairIDs(pair.Gid1, pair.Gid2)
 		p.site(ids).record(matched[ids])
 	}
 }
@@ -303,11 +287,11 @@ type pairCoverageRow struct {
 }
 
 type pairCoverageSession struct {
-	Session      uint32          `json:"session"`
-	Bin          string          `json:"binary"`
-	Test         string          `json:"test"`
-	Mode         GranularityMode `json:"granularity"`
-	PairIdentity string          `json:"pair_identity"`
+	Session      uint32 `json:"session"`
+	Bin          string `json:"binary"`
+	Test         string `json:"test"`
+	Mode         string `json:"granularity"`
+	PairIdentity string `json:"pair_identity"`
 }
 
 type pairCoverageSummary struct {
@@ -353,9 +337,6 @@ func (p *pairCoverage) summarize(session pairCoverageSession) pairCoverageSummar
 	summary := pairCoverageSummary{pairCoverageSession: session}
 	rows := map[coverageBucket]pairCoverageCounts{{"all", "all"}: {}}
 	rules := gortCoverageRules[:]
-	if session.Mode == ModeFunction {
-		rules = []inference.Rule{inference.FCaller, inference.FCallee}
-	}
 	for _, rule := range rules {
 		rows[coverageBucket{rule.String(), "all"}] = pairCoverageCounts{}
 	}

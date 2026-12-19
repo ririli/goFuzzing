@@ -11,14 +11,15 @@ import (
 	"toolkit/cmd"
 )
 
-func Bins(paths []string, outputDir string) {
+func Bins(paths []string, outputDir string) []string {
+	var built []string
 	resCh := make(chan string, 100)
 	tests := make([]string, 0)
 	var mu sync.Mutex
 	goPath, err := exec.LookPath("go")
 	if err != nil {
 		fmt.Println("Error: go compiler not found in PATH")
-		return
+		return nil
 	}
 	fmt.Printf("[DEBUG] goPath = %s\n", goPath)
 
@@ -41,7 +42,7 @@ func Bins(paths []string, outputDir string) {
 	}
 	if err := os.MkdirAll(outputPath, 0755); err != nil {
 		fmt.Printf("Error creating output directory %s: %v\n", outputPath, err)
-		return
+		return nil
 	}
 	fmt.Printf("Output directory: %s\n", outputPath)
 
@@ -69,6 +70,7 @@ func Bins(paths []string, outputDir string) {
 
 			t := cmd.ListTests(opath)
 			mu.Lock()
+			built = append(built, opath)
 			tests = append(tests, t...)
 			mu.Unlock()
 			resCh <- fmt.Sprintf("Handle\t%s OK", opath)
@@ -99,7 +101,7 @@ func Bins(paths []string, outputDir string) {
 	all := len(dirs)
 	if all == 0 {
 		fmt.Println("No directories to process")
-		return
+		return nil
 	}
 	for {
 		select {
@@ -138,7 +140,7 @@ func Bins(paths []string, outputDir string) {
 				for _, test := range tests {
 					fmt.Println(test)
 				}
-				return
+				return built
 			}
 		}
 	}

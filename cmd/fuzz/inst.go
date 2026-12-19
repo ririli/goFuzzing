@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"toolkit/pkg/analysis"
 )
 
 func executableName(name string) string {
@@ -32,7 +34,8 @@ func getInstPath() string {
 	return filepath.Join("bin", executableName("inst"))
 }
 
-func Inst(paths []string, check_pos string, granularity string, noAfterGo bool) error {
+func Inst(paths []string, check_pos string, noAfterGo bool, manifest *analysis.Manifest) error {
+	var mu sync.Mutex
 	// 检查是否有文件需要处理
 	if len(paths) == 0 {
 		fmt.Println("No Go files found in the specified path")
@@ -51,9 +54,12 @@ func Inst(paths []string, check_pos string, granularity string, noAfterGo bool) 
 	var failedFiles []string
 
 	dowork := func(path string) {
-		args := []string{"--file", path, "--checkpos", check_pos, "--granularity", granularity}
+		args := []string{"--file", path, "--checkpos", check_pos, "--granularity", "goroutine"}
 		if noAfterGo {
 			args = append(args, "--no-aftergo")
+		}
+		if manifest != nil {
+			args = append(args, "--emit-sites")
 		}
 		command := exec.Command(toolpath, args...)
 		var out, out2 bytes.Buffer
@@ -62,6 +68,17 @@ func Inst(paths []string, check_pos string, granularity string, noAfterGo bool) 
 		err := command.Run()
 		var result string
 		if err == nil {
+			if manifest != nil {
+				mu.Lock()
+				for line := range strings.SplitSeq(out.String(), "\n") {
+					var offset int
+					var id uint64
+					if _, err := fmt.Sscanf(line, "[SSA_SITE] %d %d", &offset, &id); err == nil {
+						manifest.Bind(path, offset, id)
+					}
+				}
+				mu.Unlock()
+			}
 			result = fmt.Sprintf("Handle\t%s OK", path)
 		} else {
 			result = fmt.Sprintf("Handle\t%s FAIL", path)

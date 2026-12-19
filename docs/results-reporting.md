@@ -34,11 +34,11 @@
 
 ### 调度 pair 覆盖率
 
-- 每个 G/F 搜索会话在逐二进制日志输出 `[PAIR_COVERAGE_BEGIN]` 和 `[PAIR_COVERAGE]`。G 按父、子、兄弟和同父孩子两两配对统计，F 按 caller、callee 统计。来源按预执行区间重叠、搜索期间的区间重叠、定向会合和纯结构细分。
+- 每个 G 搜索会话在逐二进制日志输出 `[PAIR_COVERAGE_BEGIN]` 和 `[PAIR_COVERAGE]`。G 按父、子、兄弟和同父孩子两两配对统计，历史 F 按 caller、callee 统计。来源按预执行区间重叠、搜索期间的区间重叠、定向会合和纯结构细分。
 - `generated` 是预执行和 fuzzing 生成的候选对的并集大小，`dispatched` 是其中至少一次随成功启动的子进程派发过的对数，`hit` 是已派发且至少一次收到匹配会合信号的对数。预执行直接观测到的 pair 只记区间重叠，即使后来派发或会合，仍排除在这三项之外。一直没有匹配反馈的已派发候选计入 `unknown_feedback`，无生成来源的派发另计。
 - G 的静态入口与实例入口按无序站点对合并计数。AfterGo 对按有序的 AfterGo 站点和入口站点去重，两端的钩子类型参与区分。F 按无序函数 ID 对去重。操作对单独调度和统计。多条规则可分别计入同一个候选，`all/all` 对各规则合并去重。
 - 用下列命令按项目、轮次和颗粒度汇总。项目率由 G、T、H 各自求和后计算，`null` 表示分母为零。脚本保留各会话及其日志位置，将缺少采集记录或收尾的会话列入 `incomplete_sessions`。旧版 G 测试二进制的运行时规则来源可能显示为 `unknown`，新来源字段在已有插桩副本重新编译后可用。
-- G 批量调度日志用 `pair_identity: "hook_site"` 标记钩子站点口径，F 继续使用 `site`。旧日志保留既有口径，需单独汇总。脚本拒绝在同一颗粒度下混合两种口径。
+- G 批量调度日志用 `pair_identity: "hook_site"` 标记钩子站点口径，历史 F 使用 `site`。旧日志保留既有口径，需单独汇总。脚本拒绝在同一颗粒度下混合两种口径。
 
 ```bash
 python3 scripts/pair_coverage.py --project PROJECT --round ROUND /path/to/gopieRes > pair_coverage.json

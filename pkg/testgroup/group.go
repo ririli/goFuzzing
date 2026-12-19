@@ -9,7 +9,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"toolkit/pkg/function"
 	"toolkit/pkg/goroutine"
 	"toolkit/pkg/operation"
 )
@@ -44,7 +43,11 @@ type RoundResult struct {
 	Members []MemberResult `json:"members"`
 }
 
+// Keep the mode argument for existing instrumented G wrappers.
 func Run(t *testing.T, mode string) {
+	if mode != "goroutine" {
+		t.Fatalf("unsupported GoPie test group mode %q", mode)
+	}
 	t.Helper()
 	raw := os.Getenv(EnvMembers)
 	if raw == "" {
@@ -84,7 +87,7 @@ func Run(t *testing.T, mode string) {
 		round = int(roundNumber.Add(1))
 		fmt.Printf("%s%d\n", RoundStartPrefix, round)
 	} else {
-		finish = beginTracing(t, mode)
+		finish = beginTracing()
 	}
 	results := make([]MemberResult, len(members))
 	for i, name := range members {
@@ -105,7 +108,7 @@ func Run(t *testing.T, mode string) {
 	})
 	for i, name := range members {
 		t.Run(name, func(child *testing.T) {
-			if !replay && mode == "goroutine" {
+			if !replay {
 				goroutine.BindSpawnRoot(child.Name())
 			}
 			child.Cleanup(func() {
@@ -125,24 +128,12 @@ func Run(t *testing.T, mode string) {
 	}
 }
 
-func beginTracing(t *testing.T, mode string) (finish func()) {
-	switch mode {
-	case "goroutine":
-		goroutine.EnterMain()
-		goroutine.ParseInput()
-		finish = func() {
-			goroutine.ExitMain()
-			goroutine.PrintGoroutinePairs()
-		}
-	case "function":
-		function.EnterMain()
-		function.ParseInput()
-		finish = func() {
-			function.ExitMain()
-			function.PrintFunctionPairs()
-		}
-	default:
-		t.Fatalf("unknown GoPie test group mode %q", mode)
+func beginTracing() (finish func()) {
+	goroutine.EnterMain()
+	goroutine.ParseInput()
+	finish = func() {
+		goroutine.ExitMain()
+		goroutine.PrintGoroutinePairs()
 	}
 	operation.ParseInput()
 	return finish

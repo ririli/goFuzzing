@@ -125,14 +125,3 @@ func (co *CorpusOp) generateFromGortGroups(pair *feedback.GortPairInfo, seen map
 		co.generateFromGroupedOps(first.ops, second, seen)
 	}
 }
-
-func (co *CorpusOp) generateFromFuncGroups(pair *feedback.SuspiciousPairInfo, seen map[string]struct{}, groups map[uint64]*opGroup) {
-	first, ok := co.cachedOpGroup(pair.FuncID1, groups, co.getOpsByFunc)
-	if !ok {
-		return
-	}
-	second, ok := co.cachedOpGroup(pair.FuncID2, groups, co.getOpsByFunc)
-	if ok {
-		co.generateFromGroupedOps(first.ops, second, seen)
-	}
-}

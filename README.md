@@ -50,35 +50,11 @@ GoPie 是 Go 并发缺陷实验的研究原型，通过 AST 插桩 + 调度搜�
 
 批量运行时，给 `scripts/run_full.sh` 同时传入 `--test-group-bin <相对 bin-dir 的二进制路径>` 和 `--test-group <正则>`，可选 `--test-repeat N`。分组批次使用独立结果目录，续跑沿用原分组参数、重复次数及 `--resume`。
 
-## 颗粒度模式
+## 调度模式
 
-`GoPie` 支持 goroutine 与 function 两种调度颗粒度：
+当前分支仅支持 goroutine 调度。预执行收集并发对，随后按覆盖信息增量生成 OP 对。默认搜索使用实例入口和 AfterGo。full 任务还支持 random、nosched 和 mu 对照。
 
-- goroutine 模式：以 goroutine 并发对为调度单元，OP 对从已覆盖 goroutine 对的 gid 链路生成
-- function 模式：以函数并发对为调度单元，OP 对从已覆盖函数对的 funcID 链路（[FB] 日志 fids 字段）生成
-
-OP（操作对）仅在预执行种子收集结束后一次性生成，fuzzing 阶段再按覆盖信号增量补充。
-
-### 切换方式
-
-插桩与测试两个阶段都需要指定同一颗粒度（通过 `--granularity` 参数）：
-
-~~~shell
-# goroutine 模式（默认）
-./bin/fuzz --task inst --path your_project_to_be_tested --granularity goroutine
-./bin/fuzz --task full --path path_of_test_binaries --granularity goroutine
-
-# function 模式
-./bin/fuzz --task inst --path your_project_to_be_tested --granularity function
-./bin/fuzz --task full --path path_of_test_binaries --granularity function
-~~~
-
-也可以改用 `FUZZ_MODE` 环境变量设置（CLI 参数优先于环境变量）：
-
-~~~shell
-FUZZ_MODE=function ./bin/fuzz --task inst --path your_project_to_be_tested
-FUZZ_MODE=function ./bin/fuzz --task full --path path_of_test_binaries
-~~~
+旧脚本可以继续传入 `--granularity goroutine`。Go 命令优先读取显式参数，其次读取 `FUZZ_MODE`。非空的其他模式会报错。复现历史 F 数据请使用当时的工具版本及独立副本。
 
 ## Linux 批量实验
 
@@ -90,11 +66,9 @@ bash scripts/run_full.sh \
   --bin-dir testbins/nonblocking \
   --out-dir zgortResult/nonblocking \
   --granularity goroutine \
-  --timeout 60 \
-  --fuzz-time 0 \
+  --timeout 500 \
+  --fuzz-time 2400 \
   --recover-timeout 200
 ~~~
 
 `--bin-dir` 中只有带 Unix 执行权限的普通文件会被当作测试二进制。每个二进制的完整输出会写入指定的结果目录，同时聚合 `allpanic.txt` 和 `alldatarace.txt`。
-
-参数大小写不敏感，支持 `function`/`func` 别名；非法值或未指定时回退为 `goroutine`。

@@ -15,29 +15,42 @@ import (
 // globalCompletion owns the frozen main-search universe. A seen value is true
 // only after the pair was included in a successfully started process.
 type globalCompletion struct {
-	products    []instanceProduct
-	queue       []instancePair
-	seen        map[instancePair]bool
-	witnesses   map[[32]byte]bool // value is true for witnesses from the main search
-	mainReason  string
-	mainRuns    int32
-	mainHits    int
-	mainSent    int
-	runs        int
-	started     int
-	hits        int
-	timeouts    int
-	unmatched   int
-	interrupted int
-	elapsed     time.Duration
+	filter        entryFilter
+	timeoutPolicy string
+	graph         timeoutGraph
+	timeoutPruned int
+	products      []instanceProduct
+	queue         []instancePair
+	seen          map[instancePair]bool
+	witnesses     map[[32]byte]bool // value is true for witnesses from the main search
+	mainReason    string
+	mainRuns      int32
+	mainHits      int
+	mainSent      int
+	runs          int
+	started       int
+	hits          int
+	timeouts      int
+	unmatched     int
+	interrupted   int
+	elapsed       time.Duration
 }
 
 func freezeGlobalCompletion(search *globalSearch, started map[instancePair]bool, reason string, runs int32) *globalCompletion {
 	c := &globalCompletion{
+		filter: search.filter, timeoutPolicy: search.timeoutPolicy,
 		seen: make(map[instancePair]bool, len(search.known)), witnesses: maps.Clone(search.traces),
 		mainReason: reason, mainRuns: runs, mainHits: search.uniqueCovered, mainSent: len(started),
 	}
+	c.filter.Counts = maps.Clone(search.filter.Counts)
+	c.filter.Rejected = maps.Clone(search.filter.Rejected)
+	if c.timeoutPolicy == "prune" {
+		c.graph = search.graph
+	}
 	for pair := range search.known {
+		if !started[pair] && c.skipTimeout(pair) {
+			continue
+		}
 		c.seen[pair] = started[pair]
 		if !started[pair] {
 			c.queue = append(c.queue, pair)
@@ -49,6 +62,16 @@ func freezeGlobalCompletion(search *globalSearch, started map[instancePair]bool,
 	c.products = append(c.products, search.products[structuralEntries]...)
 	c.products = append(c.products, search.products[structuralAfterGo]...)
 	return c
+}
+
+// Completion freezes direct observations with the main-search universe.
+func (c *globalCompletion) skipTimeout(p instancePair) bool {
+	if c.timeoutPolicy != "prune" || c.graph.hint(p).side == 0 {
+		return false
+	}
+	c.timeoutPruned++
+	c.filter.reject(p.entryTarget())
+	return true
 }
 
 func sortCoverageQueue(queue []instancePair) {
@@ -79,6 +102,9 @@ func (c *globalCompletion) next(ctx context.Context) (instancePair, bool) {
 			continue
 		}
 		if _, seen := c.seen[pair]; seen || !pair.valid() {
+			continue
+		}
+		if c.filter.skip(pair) || c.skipTimeout(pair) {
 			continue
 		}
 		c.seen[pair] = false
@@ -163,14 +189,15 @@ func (c *globalCompletion) record(run RunContext) {
 }
 
 func (c *globalCompletion) logSummary(sessionID uint32, test, status, reason string) {
+	c.filter.log(sessionID, test, "cumulative")
 	lateWitnesses := 0
 	for _, main := range c.witnesses {
 		if !main {
 			lateWitnesses++
 		}
 	}
-	fmt.Printf("[GLOBAL_COMPLETION] session=%d test=%q status=%s reason=%s main_stop=%s main_executions=%d main_unique_hits=%d main_first_dispatches=%d extra_executions=%d extra_first_dispatches=%d extra_unique_hits=%d extra_timeouts=%d extra_unmatched=%d extra_interrupted=%d extra_elapsed_ms=%d known_candidates=%d known_remaining=%d enumeration_complete=%t new_witnesses=%d\n",
+	fmt.Printf("[GLOBAL_COMPLETION] session=%d test=%q status=%s reason=%s main_stop=%s main_executions=%d main_unique_hits=%d main_first_dispatches=%d extra_executions=%d extra_first_dispatches=%d extra_unique_hits=%d extra_timeouts=%d extra_unmatched=%d extra_interrupted=%d extra_elapsed_ms=%d known_candidates=%d known_remaining=%d enumeration_complete=%t new_witnesses=%d timeout_pruned=%d\n",
 		sessionID, test, status, reason, c.mainReason, c.mainRuns, c.mainHits, c.mainSent, c.runs, c.started,
 		c.hits, c.timeouts, c.unmatched, c.interrupted, c.elapsed.Milliseconds(),
-		c.mainSent+c.started+len(c.queue), len(c.queue), len(c.products) == 0, lateWitnesses)
+		c.mainSent+c.started+len(c.queue), len(c.queue), len(c.products) == 0, lateWitnesses, c.timeoutPruned)
 }

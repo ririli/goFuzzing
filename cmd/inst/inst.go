@@ -11,13 +11,9 @@ import (
 
 func main() {
 	cmd.ParseFlags()
-	// 归一化颗粒度（大小写不敏感，支持 func 别名），后续一律使用归一化后的值
-	granularity := cmd.NormalizeGranularity(cmd.Opts.Granularity)
-	isFunc := granularity == "function"
-	if isFunc && cmd.Opts.NoAfterGo {
-		log.Fatal("--no-aftergo requires goroutine granularity")
+	if err := cmd.ValidateGranularity(cmd.Opts.Granularity); err != nil {
+		log.Fatal(err)
 	}
-
 	if cmd.Opts.Dir != "" {
 		files := cmd.ListFiles(cmd.Opts.Dir, func(s string) bool {
 			return strings.Contains(s, ".go")
@@ -25,17 +21,7 @@ func main() {
 
 		failed := 0
 		for _, file := range files {
-			reg := inst.NewPassRegistry()
-
-			if isFunc {
-				reg.Register("func", func() inst.InstPass { return &passes.FunctionPass{} })
-			} else {
-				reg.Register("gort", func() inst.InstPass { return &passes.GoroutinePass{DisableAfterGo: cmd.Opts.NoAfterGo} })
-			}
-			reg.Register("channel", func() inst.InstPass { return &passes.ChRecPass{} })
-			reg.Register("select", func() inst.InstPass { return &passes.SelectPass{} })
-			reg.Register("waitgroup", func() inst.InstPass { return &passes.WgPass{} })
-			reg.Register("test", func() inst.InstPass { return &passes.TestPass{Pos: cmd.Opts.Pos, Granularity: granularity} })
+			reg := newRegistry()
 
 			err := cmd.HandleSrcFile(file, reg, reg.ListOfPassNames())
 			log.Println("Inst " + file)
@@ -52,21 +38,24 @@ func main() {
 		if cmd.Opts.File == "" {
 			log.Fatalf("Need source file")
 		}
-		reg := inst.NewPassRegistry()
-
-		if isFunc {
-			reg.Register("func", func() inst.InstPass { return &passes.FunctionPass{} })
-		} else {
-			reg.Register("gort", func() inst.InstPass { return &passes.GoroutinePass{DisableAfterGo: cmd.Opts.NoAfterGo} })
-		}
-		reg.Register("channel", func() inst.InstPass { return &passes.ChRecPass{} })
-		reg.Register("select", func() inst.InstPass { return &passes.SelectPass{} })
-		reg.Register("waitgroup", func() inst.InstPass { return &passes.WgPass{} })
-		reg.Register("test", func() inst.InstPass { return &passes.TestPass{Pos: cmd.Opts.Pos, Granularity: granularity} })
+		reg := newRegistry()
 
 		if err := cmd.HandleSrcFile(cmd.Opts.File, reg, reg.ListOfPassNames()); err != nil {
 			log.Printf("error %v", err.Error())
 			os.Exit(1)
 		}
 	}
+}
+
+func newRegistry() *inst.PassRegistry {
+	reg := inst.NewPassRegistry()
+
+	reg.Register("gort", func() inst.InstPass {
+		return &passes.GoroutinePass{DisableAfterGo: cmd.Opts.NoAfterGo, EmitSites: cmd.Opts.EmitSites}
+	})
+	reg.Register("channel", func() inst.InstPass { return &passes.ChRecPass{} })
+	reg.Register("select", func() inst.InstPass { return &passes.SelectPass{} })
+	reg.Register("waitgroup", func() inst.InstPass { return &passes.WgPass{} })
+	reg.Register("test", func() inst.InstPass { return &passes.TestPass{Pos: cmd.Opts.Pos} })
+	return reg
 }

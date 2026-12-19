@@ -15,14 +15,9 @@ import (
 	"toolkit/pkg/feedback"
 )
 
-var (
-	normal = true
-)
-
 type Monitor struct {
 	etimes          int32
 	max             int32
-	doinit          uint32
 	bugs            *bug.Set
 	groupCompleted  int
 	groupExecuted   int
@@ -82,13 +77,6 @@ type runAnalysis struct {
 	triggered        bool
 }
 
-// analyzeRun 解析一次执行的输出：信号与 bug 事件。
-// bugs 为本 Monitor 私有集合（驱动 fuzzing 进展判断）；shared 为可选的
-// 跨测试共享集合（非 nil 时同步写入，用于聚合报告）；bin/fn 记入证据供来源定位。
-func analyzeRun(ctx RunContext, executionID uint64, bugs, shared *bug.Set, bin, fn string) runAnalysis {
-	return analyzeRunContext(context.Background(), ctx, executionID, bugs, shared, bin, fn)
-}
-
 func inputDescription(in Input) string {
 	parts := make([]string, 0, 2)
 	if in.pairInput != nil {
@@ -135,14 +123,6 @@ func analyzeRunContext(session context.Context, ctx RunContext, executionID uint
 	if ctx.In.pairInput != nil && !ctx.In.pairInput.IsEmpty() {
 		evidence.Mode = "validate"
 		evidence.PairInput = ctx.In.pairInput.description()
-		hasInput = true
-	} else if ctx.In.gortPair != nil && len(ctx.In.gortPair.TryPair) > 0 {
-		evidence.Mode = "validate"
-		evidence.PairInput = ctx.In.gortPair.ToString()
-		hasInput = true
-	} else if ctx.In.funcPair != nil && len(ctx.In.funcPair.TryPair) > 0 {
-		evidence.Mode = "validate"
-		evidence.PairInput = ctx.In.funcPair.ToString()
 		hasInput = true
 	}
 	if hasInput {
@@ -235,6 +215,10 @@ func (run *RunContext) readInstanceResults(outcome executionOutcome) {
 			run.entryResults = append(run.entryResults, aftergo.EntryEvent{Target: target, Status: missing})
 		}
 		aftergo.ReadLines(context.Background(), run.Out.O, aftergo.EntryEventLine, func(event aftergo.EntryEvent) {
+			if input.Global && event.Target.Right < event.Target.Left {
+				event.Target = aftergo.NewEntryTarget(event.Target.Left, event.Target.Right)
+				event.LeftInstance, event.RightInstance = event.RightInstance, event.LeftInstance
+			}
 			index, sent := results[event.Target]
 			if !sent {
 				return
@@ -264,13 +248,8 @@ func coveredPairsContext(session context.Context, signals []*feedback.CoverageSi
 	return pairs
 }
 
-func matchesCoveredInput(in Input, pairSignals, opSignals []*feedback.CoverageSignal) bool {
-	return matchesCoveredInputContext(context.Background(), in, pairSignals, opSignals)
-}
-
 func matchesCoveredInputContext(session context.Context, in Input, pairSignals, opSignals []*feedback.CoverageSignal) bool {
 	work := sessionWork{ctx: session}
-	// 先检查统一的 pairInput，再回退到旧字段
 	matchPair := func() bool {
 		if in.pairInput != nil && !in.pairInput.IsEmpty() {
 			for _, signal := range pairSignals {
@@ -284,41 +263,7 @@ func matchesCoveredInputContext(session context.Context, in Input, pairSignals, 
 					if work.canceled() {
 						return false
 					}
-					if pair != nil && pairSignalKey(pair.ID1(), pair.ID2()) == pairSignalKey(signal.PreID, signal.NextID) {
-						return true
-					}
-				}
-			}
-		} else if in.gortPair != nil && len(in.gortPair.TryPair) > 0 {
-			for _, signal := range pairSignals {
-				if work.canceled() {
-					return false
-				}
-				if signal == nil || !signal.Success {
-					continue
-				}
-				for _, pair := range in.gortPair.TryPair {
-					if work.canceled() {
-						return false
-					}
 					if pair != nil && pairSignalKey(pair.Gid1, pair.Gid2) == pairSignalKey(signal.PreID, signal.NextID) {
-						return true
-					}
-				}
-			}
-		} else if in.funcPair != nil && len(in.funcPair.TryPair) > 0 {
-			for _, signal := range pairSignals {
-				if work.canceled() {
-					return false
-				}
-				if signal == nil || !signal.Success {
-					continue
-				}
-				for _, pair := range in.funcPair.TryPair {
-					if work.canceled() {
-						return false
-					}
-					if pair != nil && pairSignalKey(pair.FuncID1, pair.FuncID2) == pairSignalKey(signal.PreID, signal.NextID) {
 						return true
 					}
 				}
@@ -371,10 +316,6 @@ func shouldStopByFuzzTime(startTime time.Time, maxFuzzTime int) bool {
 	return maxFuzzTime > 0 && time.Since(startTime) >= time.Duration(maxFuzzTime)*time.Second
 }
 
-func sendMonitorLog(logCh chan<- string, message string) {
-	sendMonitorLogContext(context.Background(), logCh, message)
-}
-
 func sendMonitorLogContext(session context.Context, logCh chan<- string, message string) {
 	if logCh == nil {
 		return
@@ -385,23 +326,17 @@ func sendMonitorLogContext(session context.Context, logCh chan<- string, message
 	}
 }
 
-func logBugFindings(logCh chan<- string, wid uint32, executionID uint64, findings []bugFinding) {
-	logBugFindingsContext(context.Background(), logCh, wid, executionID, findings)
-}
-
 func logBugFindingsContext(session context.Context, logCh chan<- string, wid uint32, executionID uint64, findings []bugFinding) {
 	work := sessionWork{ctx: session}
 	for _, finding := range findings {
 		if work.canceled() {
 			return
 		}
-		if normal {
-			sendMonitorLogContext(session, logCh, fmt.Sprintf(
-				"%s\t[WORKER %v] ORACLE kind=%s signature=%s new=%t count=%d associated=%t execution=%d message=%q",
-				time.Now().String(), wid, finding.event.Kind, finding.event.Signature,
-				finding.isNew, finding.record.Count, finding.record.Last.Associated,
-				executionID, finding.event.Message))
-		}
+		sendMonitorLogContext(session, logCh, fmt.Sprintf(
+			"%s\t[WORKER %v] ORACLE kind=%s signature=%s new=%t count=%d associated=%t execution=%d message=%q",
+			time.Now().String(), wid, finding.event.Kind, finding.event.Signature,
+			finding.isNew, finding.record.Count, finding.record.Last.Associated,
+			executionID, finding.event.Message))
 		if finding.isNew && finding.event.Report != "" {
 			group := ""
 			if evidence := finding.record.Last; evidence.GroupMembers != "" {
@@ -426,7 +361,6 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	if m.max == int32(0) {
 		m.max = int32(cfg.MaxExecution)
 	}
-	m.doinit = uint32(1)
 	m.bugs = bug.NewSet()
 	debug := cfg.LogLevel == "debug"
 	info := debug || cfg.LogLevel == "info"
@@ -434,60 +368,45 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	defer stop()
 	work := sessionWork{ctx: session}
 	replay := cfg.GroupRepeat > 1
-	// 根据颗粒度创建 adapter 与 PairCorpus（统一入口，避免多处模式分支）
-	var adapter *GranularityAdapter
-	var pairCorpus PairCorpus
 	var corpusOp *CorpusOp
 	var gort *CorpusGort
-	var spawn *spawnCorpus
 	var entry *entryCorpus
 	var coverage *pairCoverage
 	var global *globalSearch
 	var coverageSession pairCoverageSession
 	if !replay {
-		adapter = GetAdapter(cfg.Granularity)
-		pairCorpus = adapter.newCorpusContext(session, &cfg.Phase, cfg.DisabledInference)
+		gort = NewCorpusGort(&cfg.Phase)
+		gort.setContext(session)
+		gort.disabledInference = cfg.DisabledInference
 		coverage = newPairCoverage()
 		corpusOp = NewCorpusOp(&cfg.Phase)
 		corpusOp.setContext(session)
 		if !cfg.UseMutate {
 			corpusOp.selectNum = 1
 		}
-		gort, _ = pairCorpus.(*CorpusGort)
-		if gort != nil {
-			gort.coverage = coverage
-			if cfg.UseMutate && !cfg.NoSchedule {
-				global = newGlobalSearch(session)
-				global.coverage = coverage
-				gort.global = global
-				if cfg.RandomSelect {
-					global.setRandom(cfg.RandomSeed)
-				}
-			} else {
-				spawn = newSpawnCorpus(session)
-				spawn.coverage = coverage
-				gort.spawn = spawn
-				entry = newEntryCorpus(session, !cfg.DisableEntryReduction)
-				entry.coverage = coverage
-				entry.logPruned = debug
-				gort.entry = entry
+		gort.coverage = coverage
+		if cfg.UseMutate && !cfg.NoSchedule {
+			global = newGlobalSearch(session)
+			global.configure(cfg)
+			global.coverage = coverage
+			gort.global = global
+			if cfg.RandomSelect {
+				global.setRandom(cfg.RandomSeed)
 			}
-		} else if functions, ok := pairCorpus.(*CorpusFunc); ok {
-			functions.coverage = coverage
+		} else {
+			entry = newEntryCorpus(session, !cfg.DisableEntryReduction)
+			entry.coverage = coverage
+			entry.logPruned = debug
+			gort.entry = entry
 		}
 		if cfg.RandomSelect {
-			if selector, ok := pairCorpus.(interface{ SetRandom(int64) }); ok {
-				selector.SetRandom(cfg.RandomSeed)
-			}
+			gort.SetRandom(cfg.RandomSeed)
 		}
 	}
 	wid := atomic.AddUint32(&workerID, 1)
 	if coverage != nil {
 		coverageSession = pairCoverageSession{
-			Session: wid, Bin: cfg.Bin, Test: cfg.Fn, Mode: adapter.Mode, PairIdentity: "site",
-		}
-		if gort != nil {
-			coverageSession.PairIdentity = "hook_site"
+			Session: wid, Bin: cfg.Bin, Test: cfg.Fn, Mode: "goroutine", PairIdentity: "hook_site",
 		}
 		logPairCoverage("[PAIR_COVERAGE_BEGIN]", coverageSession)
 	}
@@ -503,6 +422,9 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		if cfg.ResumeCoverage {
 			var err error
 			completion, err = loadGlobalCompletion(cfg.CoverageCheckpoint)
+			if err == nil {
+				err = completion.attach(global)
+			}
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				m.coverageErr = fmt.Errorf("read coverage checkpoint for %s: %w", cfg.Fn, err)
 				return monitorResult(m.bugs)
@@ -684,7 +606,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			} else {
 				run = newRun()
 				if !replay && !cfg.NoSchedule {
-					run.In.pairInput = pairCorpus.GetInput()
+					run.In.pairInput = gort.GetInput()
 					run.In.tryOpPair = corpusOp.getInput(cfg.UseMutate)
 					if work.canceled() {
 						return
@@ -784,7 +706,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		if mainStop != "" {
 			return
 		}
-		preExec := pairCorpus.InPreExec()
+		preExec := gort.InPreExec()
 		// Drain concurrent pre-execution witnesses before ranking the first
 		// validation batch, including those launched before stability was met.
 		if !preExec && preExecInProgress > 0 {
@@ -891,12 +813,8 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("[TEST_GROUP_RESULT] entry=%s execution=%d status=%s%s %s=%s",
 				cfg.Fn, executionID, status, ctx.replay.LogFields(), label, ctx.groupDetails))
 		}
-		var inputc string
-
-		inputc = inputDescription(ctx.In)
-
 		if debug {
-			sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Input: %s", time.Now().String(), wid, inputc))
+			sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Input: %s", time.Now().String(), wid, inputDescription(ctx.In)))
 		}
 
 		analysis := analyzeRunContext(session, ctx, executionID, m.bugs, cfg.SharedBugs, cfg.Bin, cfg.Fn)
@@ -907,12 +825,11 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 
 		madeProgress := analysis.newOracleFinding
 		if !replay {
-			// stderr → 种子信息（通过 GranularityAdapter 解析，按颗粒度分发）
-			pairs, opInfos, err := adapter.ParsePairsContext(session, ctx.Out.Trace)
+			pairs, opInfos, err := feedback.ParseGortPairsContext(session, ctx.Out.Trace)
 			if err == nil {
 				if len(pairs) > 0 {
-					coverage.collect(session, pairs, adapter.Mode, ctx.Out.Trace, ctx.preExec)
-					pairCorpus.AddConcurrencyPairs(pairs)
+					coverage.collect(session, pairs, ctx.Out.Trace, ctx.preExec)
+					gort.AddPair(pairs)
 				}
 				if len(opInfos) > 0 {
 					corpusOp.Add(opInfos)
@@ -924,7 +841,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			var tree instanceTree
 			validTrace := global != nil && traceReady(ctx.Out.Trace)
 			mainTrace = mainTrace || validTrace
-			if validTrace || spawn != nil && ctx.In.spawnTrace && (pairCorpus.InPreExec() || cfg.UseMutate) {
+			if validTrace || entry != nil && ctx.In.spawnTrace && (gort.InPreExec() || cfg.UseMutate) {
 				tree = readInstanceTree(session, ctx.Out.Trace)
 				if global != nil {
 					natural := ctx.In.pairInput.IsEmpty() && (ctx.In.tryOpPair == nil || len(ctx.In.tryOpPair.TryPair) == 0)
@@ -937,9 +854,9 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 				global.traceMissing++
 			}
 			newEdges := 0
-			edges, err := adapter.ParseEdgesContext(session, ctx.Out.Trace)
+			edges, err := feedback.ParseGortEdgesContext(session, ctx.Out.Trace)
 			if len(edges) > 0 {
-				newEdges = pairCorpus.AddConcurrencyEdges(edges)
+				newEdges = gort.AddGortEdges(edges)
 			}
 			if err != nil && debug {
 				sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Failed to parse some topology edges: %v", time.Now().String(), wid, err))
@@ -949,16 +866,16 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			}
 
 			// 预执行阶段判断（通过接口统一调用）
-			wasPreExec := pairCorpus.InPreExec()
+			wasPreExec := gort.InPreExec()
 			if wasPreExec {
-				pairCorpus.TryEndPreExec(cfg.MaxPreExecRound)
+				gort.TryEndPreExec(cfg.MaxPreExecRound)
 			}
-			if global != nil && ctx.preExec && preExecInProgress == 0 && !pairCorpus.InPreExec() {
+			if global != nil && ctx.preExec && preExecInProgress == 0 && !gort.InPreExec() {
 				fmt.Printf("[GLOBAL_PRESTAGE] witnesses=%d overlap_evidence=%d session=%d test=%q\n",
 					len(global.traces), len(global.overlapEvidence), wid, cfg.Fn)
-				pairCorpus.OnPreExecEnd(corpusOp)
+				gort.OnPreExecEnd(corpusOp)
 			} else if global == nil && wasPreExec {
-				pairCorpus.OnPreExecEnd(corpusOp)
+				gort.OnPreExecEnd(corpusOp)
 			}
 			if work.canceled() {
 				return monitorResult(m.bugs)
@@ -970,45 +887,16 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 				sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Signals: pair=%d op=%d",
 					time.Now().String(), wid, len(pairSignals), len(opSignals)))
 			}
-			madeProgress = madeProgress || newEdges > 0 || pairCorpus.InPreExec()
+			madeProgress = madeProgress || newEdges > 0 || gort.InPreExec()
 			if global != nil {
 				before := global.uniqueCovered
 				newSites := global.apply(&ctx, validTrace, wid, cfg.Fn, executionID)
 				madeProgress = madeProgress || ctx.preExec || global.uniqueCovered > before
 				corpusOp.OnGortCovered(gort.addPairs(newSites))
 			} else {
-				var instancePairs []pairIDs
-				var instanceHit, instanceTimeout bool
 				for _, result := range ctx.entryResults {
-					instanceHit = instanceHit || result.Status == aftergo.Covered
-					instanceTimeout = instanceTimeout || result.Status == aftergo.Timeout
-					if entry.apply(result.Target, result.Status, cfg.UseMutate) {
-						madeProgress = true
-						tree.mutateEntry(result, cfg.DisabledInference, entry, spawn)
-						if ids := entryPairIDs(result.Target); ids.first != ids.second {
-							instancePairs = append(instancePairs, ids)
-						}
-					}
-				}
-				if cfg.UseMutate {
-					for _, result := range ctx.spawnResults {
-						instanceHit = instanceHit || result.Status == aftergo.Covered
-						instanceTimeout = instanceTimeout || result.Status == aftergo.Timeout
-						if spawn.apply(result.Target, result.Status) {
-							madeProgress = true
-							tree.mutateAfter(result, cfg.DisabledInference, spawn)
-						}
-					}
-					var newlyCovered []feedback.ConcurrencyPair
-					if gort != nil && (instanceHit || instanceTimeout || len(pairSignals) > 0) {
-						newlyCovered = gortToConcurrencyPairsContext(session, gort.applySignals(pairSignals, instancePairs, instanceHit, instanceTimeout))
-					} else if len(pairSignals) > 0 {
-						newlyCovered = pairCorpus.ApplyConcurrencySignals(pairSignals)
-					}
-					if len(newlyCovered) > 0 {
-						madeProgress = true
-						pairCorpus.OnCoveredByOp(corpusOp, newlyCovered)
-					}
+					// mu retries dispatched entries independently of their status.
+					entry.release(result.Target)
 				}
 			}
 			if corpusOp.applyRun(&ctx, wid, cfg.Fn) > 0 {

@@ -38,12 +38,6 @@ func (p *CorpusGort) selectBatch() *PairInput {
 		defer p.entry.mu.Unlock()
 		sites = p.entry.legacyPairsLocked(sites)
 	}
-	if p.spawn != nil {
-		if !p.lock(&p.spawn.mu) {
-			return nil
-		}
-		defer p.spawn.mu.Unlock()
-	}
 	var queue gortDispatchQueue
 	for key, site := range sites {
 		if p.canceled() {
@@ -59,15 +53,6 @@ func (p *CorpusGort) selectBatch() *PairInput {
 			}
 			queue = append(queue, scoredPair[gortDispatch]{key: "entry:" + key,
 				pair: gortDispatch{key: key, entry: group}, score: p.entry.groupWeight(group)})
-		}
-	}
-	if p.spawn != nil {
-		for key, target := range p.spawn.pending {
-			if p.canceled() {
-				return nil
-			}
-			queue = append(queue, scoredPair[gortDispatch]{key: "after:" + key,
-				pair: gortDispatch{key: key}, score: p.spawn.weight(target)})
 		}
 	}
 	if p.rng != nil {
@@ -93,22 +78,13 @@ func (p *CorpusGort) selectBatch() *PairInput {
 			candidate = heap.Pop(&queue).(scoredPair[gortDispatch])
 		}
 		item := candidate.pair
-		switch {
-		case item.site != nil:
+		if item.site != nil {
 			p.attempts[item.key]++
 			input.Pairs = append(input.Pairs, item.site)
-		case item.entry != nil:
+		} else {
 			target := p.entry.peek(item.entry)
 			if target == (aftergo.EntryTarget{}) {
 				delete(p.entry.pending, item.key)
-				continue
-			}
-			// Before expansion the group is ranked at its untried weight.
-			// A retry may have a lower score and must compete again.
-			weight := p.entry.groupWeight(item.entry)
-			if p.rng == nil && weight < candidate.score {
-				candidate.score = weight
-				heap.Push(&queue, candidate)
 				continue
 			}
 			p.entry.dispatch(item.entry)
@@ -119,10 +95,6 @@ func (p *CorpusGort) selectBatch() *PairInput {
 				candidate.score = p.entry.groupWeight(item.entry)
 				heap.Push(&queue, candidate)
 			}
-		default:
-			target := p.spawn.pending[item.key]
-			p.spawn.dispatch(item.key, target)
-			input.Spawns = append(input.Spawns, target)
 		}
 		count++
 	}

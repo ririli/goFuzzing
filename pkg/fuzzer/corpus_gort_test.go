@@ -39,14 +39,14 @@ func TestGortPairKey(t *testing.T) {
 
 func TestGortSignalKey(t *testing.T) {
 	// 大的 id 放后面
-	if got := gortSignalKey(100, 50); got != "50-100" {
-		t.Errorf("gortSignalKey(100,50) = %q, want '50-100'", got)
+	if got := pairSignalKey(100, 50); got != "50-100" {
+		t.Errorf("pairSignalKey(100,50) = %q, want '50-100'", got)
 	}
-	if got := gortSignalKey(10, 20); got != "10-20" {
-		t.Errorf("gortSignalKey(10,20) = %q, want '10-20'", got)
+	if got := pairSignalKey(10, 20); got != "10-20" {
+		t.Errorf("pairSignalKey(10,20) = %q, want '10-20'", got)
 	}
-	if got := gortSignalKey(5, 5); got != "5-5" {
-		t.Errorf("gortSignalKey(5,5) = %q, want '5-5'", got)
+	if got := pairSignalKey(5, 5); got != "5-5" {
+		t.Errorf("pairSignalKey(5,5) = %q, want '5-5'", got)
 	}
 }
 
@@ -62,14 +62,8 @@ func TestNewCorpusGort(t *testing.T) {
 	if cg.SusConPairs == nil {
 		t.Error("SusConPairs should be initialized")
 	}
-	if cg.InfeasiblePairs == nil {
-		t.Error("InfeasiblePairs should be initialized")
-	}
 	if cg.TryPairs == nil {
 		t.Error("TryPairs should be initialized")
-	}
-	if cg.pairTimeouts == nil {
-		t.Error("pairTimeouts should be initialized")
 	}
 	if cg.parents == nil || cg.children == nil {
 		t.Error("topology maps should be initialized")
@@ -240,7 +234,6 @@ func TestCorpusGort_AddPair_EnforcesGidPairStateExclusivity(t *testing.T) {
 	}
 	suspectKey := feedback.GortPairKey(suspect)
 	cg.AddPair([]*feedback.GortPairInfo{suspect})
-	cg.pairTimeouts[suspectKey] = 2
 	cg.TryPairs[suspectKey] = suspect
 
 	observed := &feedback.GortPairInfo{
@@ -257,8 +250,8 @@ func TestCorpusGort_AddPair_EnforcesGidPairStateExclusivity(t *testing.T) {
 	if countGortSignalPairs(cg.SusConPairs, 10, 20) != 0 {
 		t.Error("observed pair should remove the same gid pair from suspects")
 	}
-	if len(cg.pairTimeouts) != 0 || len(cg.TryPairs) != 0 {
-		t.Error("observed pair should clear stale timeout and try state")
+	if len(cg.TryPairs) != 0 {
+		t.Error("observed pair should clear stale try state")
 	}
 
 	cg.AddPair([]*feedback.GortPairInfo{
@@ -304,15 +297,13 @@ func TestCorpusGort_GortScore(t *testing.T) {
 	cg.AddPair([]*feedback.GortPairInfo{pair})
 	key := feedback.GortPairKey(pair)
 
-	// 无超时：score = 0.9*10 - 0*2 = 9.0
 	if score := cg.gortScore(key); score != 9.0 {
 		t.Errorf("gortScore() = %.2f, want 9.00", score)
 	}
 
-	// 模拟超时累加：score = 9.0 - 2 = 7.0
-	cg.pairTimeouts[key] = 1
-	if score := cg.gortScore(key); score != 7.0 {
-		t.Errorf("gortScore() after 1 timeout = %.2f, want 7.00", score)
+	cg.attempts = map[string]uint64{key: 1}
+	if score := cg.gortScore(key); score != 8.75 {
+		t.Errorf("gortScore() after 1 dispatch = %.2f, want 8.75", score)
 	}
 
 	// 不存在的 key
@@ -400,7 +391,7 @@ func TestCorpusGort_RefillTryPairs(t *testing.T) {
 
 	// 添加 3 个 SusConPairs，confidence 不同
 	for i, conf := range []float64{0.5, 0.9, 0.7} {
-		cg.SusConPairs[gortSignalKey(uint64(i+1), uint64(i+2))] = &feedback.GortPairInfo{
+		cg.SusConPairs[pairSignalKey(uint64(i+1), uint64(i+2))] = &feedback.GortPairInfo{
 			Gid1: uint64(i + 1), Gid2: uint64(i + 2),
 			Confidence: conf,
 		}
@@ -422,9 +413,7 @@ func TestCorpusGort_RefillTryPairs(t *testing.T) {
 	}
 }
 
-// ---------- ApplySignals ----------
-
-func TestCorpusGort_ApplySignals_Covered(t *testing.T) {
+func TestCorpusGort_AddObservedPair_Covered(t *testing.T) {
 	var phase uint32 = 1 // fuzzing 阶段
 	cg := NewCorpusGort(&phase)
 
@@ -440,10 +429,11 @@ func TestCorpusGort_ApplySignals_Covered(t *testing.T) {
 	cg.SusConPairs[key] = pair
 	cg.TryPairs[key] = pair
 
-	signals := []*feedback.CoverageSignal{
-		{PreID: 10, NextID: 20, Success: true, Kind: feedback.SignalPairCovered},
-	}
-	newly := cg.ApplySignals(signals)
+	observed := *pair
+	observed.IsObserved = true
+	observed.Confidence = 1
+	observed.SourceType = instanceCoverageSource
+	newly := cg.addPairs([]*feedback.GortPairInfo{&observed})
 
 	// 应从 SusConPairs 移入 CoveredConPairs
 	if _, ok := cg.SusConPairs[key]; ok {
@@ -453,15 +443,14 @@ func TestCorpusGort_ApplySignals_Covered(t *testing.T) {
 		t.Error("pair should be in CoveredConPairs after COVERED")
 	}
 	if len(newly) != 1 {
-		t.Errorf("newlyCovered len = %d, want 1", len(newly))
+		t.Fatalf("newlyCovered len = %d, want 1", len(newly))
 	}
-	if !pair.IsObserved || pair.Confidence != 1.0 || pair.SourceType != "fuzz_verified" {
-		t.Errorf("verified pair metadata = observed:%v confidence:%.1f source:%q",
-			pair.IsObserved, pair.Confidence, pair.SourceType)
+	if newly[0] != &observed || cg.CoveredConPairs[key] != &observed {
+		t.Error("observed instance did not replace the suspect")
 	}
 }
 
-func TestCorpusGort_ApplySignals_InfersFromCachedTopology(t *testing.T) {
+func TestCorpusGort_AddObservedPair_InfersFromCachedTopology(t *testing.T) {
 	var phase uint32 = 1
 	cg := NewCorpusGort(&phase)
 	cg.AddGortEdges([]*feedback.GortEdge{
@@ -482,12 +471,11 @@ func TestCorpusGort_ApplySignals_InfersFromCachedTopology(t *testing.T) {
 		SourceType: "old_inference",
 	}
 	cg.SusConPairs[feedback.GortPairKey(lowConfidence)] = lowConfidence
+	anchor.IsObserved = true
+	newly := cg.addPairs([]*feedback.GortPairInfo{anchor})
 
-	newly := cg.ApplySignals([]*feedback.CoverageSignal{{
-		PreID: 10, NextID: 20, Success: true, Kind: feedback.SignalPairCovered,
-	}})
 	if len(newly) != 1 || newly[0] != anchor {
-		t.Fatalf("ApplySignals() newly covered = %v, want anchor", newly)
+		t.Fatalf("AddObservedPair() newly covered = %v, want anchor", newly)
 	}
 	if lowConfidence.Confidence != 0.5 || lowConfidence.SourceType != "fuzz_inferred_adjacent" {
 		t.Errorf("existing parent candidate was not upgraded: confidence=%.1f source=%q",
@@ -502,7 +490,7 @@ func TestCorpusGort_ApplySignals_InfersFromCachedTopology(t *testing.T) {
 	}
 }
 
-func TestCorpusGort_ApplySignals_FiltersKnownGidPairs(t *testing.T) {
+func TestCorpusGort_AddObservedPair_FiltersKnownGidPairs(t *testing.T) {
 	var phase uint32 = 1
 	cg := NewCorpusGort(&phase)
 	cg.AddGortEdges([]*feedback.GortEdge{
@@ -519,22 +507,13 @@ func TestCorpusGort_ApplySignals_FiltersKnownGidPairs(t *testing.T) {
 		Gid1: 20, Gid2: 1,
 		CallLoc1: feedback.CallLocationInfo{File: "different.go", Line: 1},
 	}
-	infeasible := &feedback.GortPairInfo{
-		Gid1: 20, Gid2: 11,
-		CallLoc1: feedback.CallLocationInfo{File: "different.go", Line: 2},
-	}
 	cg.CoveredConPairs[feedback.GortPairKey(covered)] = covered
-	cg.InfeasiblePairs[feedback.GortPairKey(infeasible)] = infeasible
 
-	cg.ApplySignals([]*feedback.CoverageSignal{{
-		PreID: 10, NextID: 20, Success: true, Kind: feedback.SignalPairCovered,
-	}})
+	anchor.IsObserved = true
+	cg.AddPair([]*feedback.GortPairInfo{anchor})
 
 	if countGortSignalPairs(cg.SusConPairs, 1, 20) != 0 {
 		t.Error("covered unordered gid pair should block inferred duplicate")
-	}
-	if countGortSignalPairs(cg.SusConPairs, 11, 20) != 0 {
-		t.Error("infeasible unordered gid pair should block inferred duplicate")
 	}
 	if countGortSignalPairs(cg.SusConPairs, 12, 20) != 1 {
 		t.Error("unknown sibling pair should still be inferred")
@@ -563,66 +542,6 @@ func TestCorpusGort_AddGortEdges_PhaseOneInfersFromAllCovered(t *testing.T) {
 	}
 }
 
-func TestCorpusGort_ApplySignals_TimeoutRemoval(t *testing.T) {
-	var phase uint32 = 1
-	cg := NewCorpusGort(&phase)
-
-	loc1 := feedback.CallLocationInfo{File: "a.go", Line: 1}
-	loc2 := feedback.CallLocationInfo{File: "b.go", Line: 2}
-
-	pair := &feedback.GortPairInfo{
-		Gid1: 10, Gid2: 20,
-		CallLoc1: loc1, CallLoc2: loc2,
-	}
-	key := feedback.GortPairKey(pair)
-	cg.SusConPairs[key] = pair
-	cg.TryPairs[key] = pair
-
-	// 累积 gortMaxTimeouts 次超时
-	signal := &feedback.CoverageSignal{
-		PreID: 10, NextID: 20, Success: false, Kind: feedback.SignalPairTimeout,
-	}
-	for i := 0; i < gortMaxTimeouts; i++ {
-		cg.ApplySignals([]*feedback.CoverageSignal{signal})
-		// 恢复 TryPairs，因为 RefillTryPairs 会清空
-		if _, ok := cg.SusConPairs[key]; ok {
-			cg.TryPairs[key] = pair
-		}
-	}
-
-	if _, ok := cg.SusConPairs[key]; ok {
-		t.Error("pair should be removed from SusConPairs after max timeouts")
-	}
-	if _, ok := cg.InfeasiblePairs[key]; !ok {
-		t.Error("pair should be in InfeasiblePairs after max timeouts")
-	}
-}
-
-func TestCorpusGort_ApplySignals_SelectNumExpansion(t *testing.T) {
-	var phase uint32 = 1
-	cg := NewCorpusGort(&phase)
-
-	loc1 := feedback.CallLocationInfo{File: "a.go", Line: 1}
-	loc2 := feedback.CallLocationInfo{File: "b.go", Line: 2}
-
-	pair := &feedback.GortPairInfo{
-		Gid1: 10, Gid2: 20,
-		CallLoc1: loc1, CallLoc2: loc2,
-	}
-	key := feedback.GortPairKey(pair)
-	cg.SusConPairs[key] = pair
-	cg.TryPairs[key] = pair
-	origSelectNum := cg.selectNum
-
-	// TIMEOUT 信号，无 COVERED → selectNum 翻倍
-	cg.ApplySignals([]*feedback.CoverageSignal{
-		{PreID: 10, NextID: 20, Success: false, Kind: feedback.SignalPairTimeout},
-	})
-	if cg.selectNum != origSelectNum*2 {
-		t.Errorf("selectNum = %d, want %d (doubled)", cg.selectNum, origSelectNum*2)
-	}
-}
-
 // ---------- Get 阶段判断 ----------
 
 func TestCorpusGort_Get_PreExecReturnsNil(t *testing.T) {
@@ -638,16 +557,16 @@ func TestCorpusGort_Get_PreExecReturnsNil(t *testing.T) {
 	}
 	cg.TryPairs[feedback.GortPairKey(pair)] = pair
 
-	if out := cg.Get(); out != nil {
+	if out := cg.GetInput(); out != nil {
 		t.Error("Get() should return nil during pre-exec phase")
 	}
 }
 
 func assertGortCandidate(t *testing.T, cg *CorpusGort, gid1, gid2 uint64, confidence float64, source string) {
 	t.Helper()
-	wantKey := gortSignalKey(gid1, gid2)
+	wantKey := pairSignalKey(gid1, gid2)
 	for _, pair := range cg.SusConPairs {
-		if pair == nil || gortSignalKey(pair.Gid1, pair.Gid2) != wantKey {
+		if pair == nil || pairSignalKey(pair.Gid1, pair.Gid2) != wantKey {
 			continue
 		}
 		if pair.Confidence != confidence || pair.SourceType != source || pair.IsObserved {
@@ -660,10 +579,10 @@ func assertGortCandidate(t *testing.T, cg *CorpusGort, gid1, gid2 uint64, confid
 }
 
 func countGortSignalPairs(pairs map[string]*feedback.GortPairInfo, gid1, gid2 uint64) int {
-	wantKey := gortSignalKey(gid1, gid2)
+	wantKey := pairSignalKey(gid1, gid2)
 	count := 0
 	for _, pair := range pairs {
-		if pair != nil && gortSignalKey(pair.Gid1, pair.Gid2) == wantKey {
+		if pair != nil && pairSignalKey(pair.Gid1, pair.Gid2) == wantKey {
 			count++
 		}
 	}

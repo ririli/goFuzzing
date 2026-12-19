@@ -72,52 +72,24 @@ func TestTopPairsHonorsSessionCancellation(t *testing.T) {
 }
 
 func TestPairBatchIndexPreservesLocationsAndFreshMaps(t *testing.T) {
-	for _, mode := range []GranularityMode{ModeFunction, ModeGoroutine} {
-		t.Run(string(mode), func(t *testing.T) {
-			phase := uint32(1)
-			if mode == ModeFunction {
-				p := NewCorpusFunc(&phase)
-				for i := 1; i <= 2; i++ {
-					pair := &feedback.SuspiciousPairInfo{FuncID1: 2, FuncID2: 1, CallLoc1: feedback.CallLocationInfo{File: "a.go", Line: i}, Confidence: .2}
-					key := pair.PairKey()
-					p.SusConPairs[key] = pair
-					p.TryPairs[key] = pair
-					p.pairTimeouts[key] = 3
-				}
-				got := p.ApplySignals([]*feedback.CoverageSignal{{PreID: 1, NextID: 2, Kind: feedback.SignalPairCovered, Success: true}})
-				if len(got) != 2 || len(p.CoveredConPairs) != 2 || len(p.SusConPairs) != 0 || len(p.TryPairs) != 0 || len(p.pairTimeouts) != 0 {
-					t.Fatal("location variants did not migrate together")
-				}
-				// Replace entries without changing map length between batches.
-				for key := range p.CoveredConPairs {
-					p.CoveredConPairs[key] = &feedback.SuspiciousPairInfo{FuncID1: 3, FuncID2: 4}
-				}
-				p.AddPair([]*feedback.SuspiciousPairInfo{{FuncID1: 1, FuncID2: 2, Confidence: .7}})
-				if len(p.SusConPairs) != 1 {
-					t.Fatal("stale index hid a new pending pair")
-				}
-			} else {
-				p := NewCorpusGort(&phase)
-				for i := 1; i <= 2; i++ {
-					pair := &feedback.GortPairInfo{Gid1: 2, Gid2: 1, CallLoc1: feedback.CallLocationInfo{File: "a.go", Line: i}, Confidence: .2}
-					key := feedback.GortPairKey(pair)
-					p.SusConPairs[key] = pair
-					p.TryPairs[key] = pair
-					p.pairTimeouts[key] = 3
-				}
-				got := p.ApplySignals([]*feedback.CoverageSignal{{PreID: 1, NextID: 2, Kind: feedback.SignalPairCovered, Success: true}})
-				if len(got) != 2 || len(p.CoveredConPairs) != 2 || len(p.SusConPairs) != 0 || len(p.TryPairs) != 0 || len(p.pairTimeouts) != 0 {
-					t.Fatal("location variants did not migrate together")
-				}
-				for key := range p.CoveredConPairs {
-					p.CoveredConPairs[key] = &feedback.GortPairInfo{Gid1: 3, Gid2: 4}
-				}
-				p.AddPair([]*feedback.GortPairInfo{{Gid1: 1, Gid2: 2, Confidence: .7}})
-				if len(p.SusConPairs) != 1 {
-					t.Fatal("stale index hid a new pending pair")
-				}
-			}
-		})
+	phase := uint32(1)
+	p := NewCorpusGort(&phase)
+	for i := 1; i <= 2; i++ {
+		pair := &feedback.GortPairInfo{Gid1: 2, Gid2: 1, CallLoc1: feedback.CallLocationInfo{File: "a.go", Line: i}, Confidence: .2}
+		key := feedback.GortPairKey(pair)
+		p.SusConPairs[key] = pair
+		p.TryPairs[key] = pair
+	}
+	got := p.addPairs([]*feedback.GortPairInfo{{Gid1: 1, Gid2: 2, IsObserved: true, Confidence: 1}})
+	if len(got) != 1 || len(p.CoveredConPairs) != 1 || len(p.SusConPairs) != 0 || len(p.TryPairs) != 0 {
+		t.Fatal("location variants did not collapse into one observed site pair")
+	}
+	for key := range p.CoveredConPairs {
+		p.CoveredConPairs[key] = &feedback.GortPairInfo{Gid1: 3, Gid2: 4}
+	}
+	p.AddPair([]*feedback.GortPairInfo{{Gid1: 1, Gid2: 2, Confidence: .7}})
+	if len(p.SusConPairs) != 1 {
+		t.Fatal("stale index hid a new pending pair")
 	}
 }
 
@@ -188,51 +160,29 @@ func TestOpBucketConstructionCanCancel(t *testing.T) {
 	}
 }
 
-func pairState[P indexedPair](pairs map[string]P) map[string]string {
+func pairState(pairs map[string]*feedback.GortPairInfo) map[string]string {
 	result := make(map[string]string, len(pairs))
 	for key, pair := range pairs {
-		result[key] = fmt.Sprintf("%g/%t", pair.GetConfidence(), pair.GetObserved())
+		result[key] = fmt.Sprintf("%g/%t", pair.Confidence, pair.IsObserved)
 	}
 	return result
 }
 
 func TestIncrementalTopologyMatchesFullExpansion(t *testing.T) {
-	for _, mode := range []GranularityMode{ModeFunction, ModeGoroutine} {
-		t.Run(string(mode), func(t *testing.T) {
-			phase := uint32(0)
-			if mode == ModeFunction {
-				got, want := NewCorpusFunc(&phase), NewCorpusFunc(&phase)
-				for _, p := range []*CorpusFunc{got, want} {
-					p.AddPair([]*feedback.SuspiciousPairInfo{{FuncID1: 1, FuncID2: 10, Confidence: 1, IsObserved: true}})
-					p.AddFuncEdges([]*feedback.FuncEdge{{Caller: 1, Callee: 2, Count: 1}, {Caller: 10, Callee: 11, Count: 1}})
-				}
-				atomic.StoreUint32(&phase, 1)
-				for _, edge := range []*feedback.FuncEdge{{Caller: 20, Callee: 21, Count: 1}, {Caller: 2, Callee: 3, Count: 1}, {Caller: 10, Callee: 12, Count: 1}, {Caller: 3, Callee: 1, Count: 2}, {Caller: 10, Callee: 12, Count: 2}} {
-					want.topologyExpanded = false // reference: original full expansion on every new edge
-					if got.AddFuncEdges([]*feedback.FuncEdge{edge}) != want.AddFuncEdges([]*feedback.FuncEdge{edge}) {
-						t.Fatal("new-edge count changed")
-					}
-					if !reflect.DeepEqual(pairState(got.SusConPairs), pairState(want.SusConPairs)) {
-						t.Fatal("incremental function expansion lost or changed a candidate")
-					}
-				}
-			} else {
-				got, want := NewCorpusGort(&phase), NewCorpusGort(&phase)
-				for _, p := range []*CorpusGort{got, want} {
-					p.AddPair([]*feedback.GortPairInfo{{Gid1: 1, Gid2: 10, Confidence: 1, IsObserved: true}})
-					p.AddGortEdges([]*feedback.GortEdge{{ParentGid: 0, ChildGid: 1, Count: 1}, {ParentGid: 1, ChildGid: 2, Count: 1}, {ParentGid: 10, ChildGid: 11, Count: 1}})
-				}
-				atomic.StoreUint32(&phase, 1)
-				for _, edges := range [][]*feedback.GortEdge{{{ParentGid: 20, ChildGid: 21, Count: 1}}, {{ParentGid: 0, ChildGid: 3, Count: 1}, {ParentGid: 0, ChildGid: 4, Count: 1}}, {{ParentGid: 2, ChildGid: 3, Count: 1}}, {{ParentGid: 10, ChildGid: 12, Count: 1}}, {{ParentGid: 10, ChildGid: 12, Count: 2}}} {
-					want.topologyExpanded = false
-					if got.AddGortEdges(edges) != want.AddGortEdges(edges) {
-						t.Fatal("new-edge count changed")
-					}
-					if !reflect.DeepEqual(pairState(got.SusConPairs), pairState(want.SusConPairs)) {
-						t.Fatal("incremental goroutine expansion lost or changed a candidate")
-					}
-				}
-			}
-		})
+	phase := uint32(0)
+	got, want := NewCorpusGort(&phase), NewCorpusGort(&phase)
+	for _, p := range []*CorpusGort{got, want} {
+		p.AddPair([]*feedback.GortPairInfo{{Gid1: 1, Gid2: 10, Confidence: 1, IsObserved: true}})
+		p.AddGortEdges([]*feedback.GortEdge{{ParentGid: 0, ChildGid: 1, Count: 1}, {ParentGid: 1, ChildGid: 2, Count: 1}, {ParentGid: 10, ChildGid: 11, Count: 1}})
+	}
+	atomic.StoreUint32(&phase, 1)
+	for _, edges := range [][]*feedback.GortEdge{{{ParentGid: 20, ChildGid: 21, Count: 1}}, {{ParentGid: 0, ChildGid: 3, Count: 1}, {ParentGid: 0, ChildGid: 4, Count: 1}}, {{ParentGid: 2, ChildGid: 3, Count: 1}}, {{ParentGid: 10, ChildGid: 12, Count: 1}}, {{ParentGid: 10, ChildGid: 12, Count: 2}}} {
+		want.topologyExpanded = false
+		if got.AddGortEdges(edges) != want.AddGortEdges(edges) {
+			t.Fatal("new-edge count changed")
+		}
+		if !reflect.DeepEqual(pairState(got.SusConPairs), pairState(want.SusConPairs)) {
+			t.Fatal("incremental goroutine expansion lost or changed a candidate")
+		}
 	}
 }

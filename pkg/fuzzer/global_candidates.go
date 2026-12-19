@@ -129,7 +129,7 @@ func instanceWitness(tree instanceTree) (fingerprint [sha256.Size]byte, entries,
 	return fingerprint, entries, hooks
 }
 
-func (s *globalSearch) observe(tree instanceTree, pairs []feedback.ConcurrencyPair, natural bool) bool {
+func (s *globalSearch) observe(tree instanceTree, pairs []*feedback.GortPairInfo, natural bool) bool {
 	fingerprint, entries, hooks := instanceWitness(tree)
 	if len(entries) == 0 || s.canceled() {
 		return false
@@ -164,8 +164,8 @@ func (s *globalSearch) observe(tree instanceTree, pairs []feedback.ConcurrencyPa
 		if s.canceled() {
 			return changed
 		}
-		if pair.GetObserved() && pair.GetSource() == "observed" {
-			overlaps = append(overlaps, unorderedPairIDs(pair.ID1(), pair.ID2()))
+		if pair.IsObserved && pair.SourceType == "observed" {
+			overlaps = append(overlaps, unorderedPairIDs(pair.Gid1, pair.Gid2))
 		}
 	}
 	slices.SortFunc(overlaps, func(a, b pairIDs) int {
@@ -311,12 +311,15 @@ func (s *globalSearch) neighborWeight(pair instancePair) float64 {
 			continue
 		}
 		for _, target := range [2]instancePair{pair, {pair.second, pair.first}} {
+			// A neighbor must keep exactly one endpoint of the retired pair.
+			if (old.first == target.first) == (old.second == target.second) {
+				continue
+			}
 			waiting, missing := s.step(old.first, target.first), s.step(old.second, target.second)
 			if source.waiter == secondSide {
 				waiting, missing = missing, waiting
 			}
-			if waiting == unrelatedPoint || missing == unrelatedPoint ||
-				waiting == samePoint && missing == samePoint {
+			if waiting == unrelatedPoint || missing == unrelatedPoint {
 				continue
 			}
 			if (waiting == samePoint || waiting == laterPoint) &&

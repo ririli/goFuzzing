@@ -84,25 +84,23 @@ func TestCorpusOpSessionCanceledGenerationReleasesLock(t *testing.T) {
 	phase := uint32(1)
 	co := NewCorpusOp(&phase)
 	closeOp := makeOpInfo(1, 10, 0x100, feedback.OpTypeClose, feedback.OpKindChannel)
-	closeOp.FuncIDs = []uint64{11}
 	ops := []*feedback.OpInfo{closeOp}
 	for i := 0; i < 128; i++ {
 		sendOp := makeOpInfo(uint64(i+2), 20, 0x100, feedback.OpTypeSend, feedback.OpKindChannel)
-		sendOp.FuncIDs = []uint64{22}
 		ops = append(ops, sendOp)
 	}
 	co.Add(ops)
-	cf := NewCorpusFunc(&phase)
-	pair := &feedback.SuspiciousPairInfo{FuncID1: 11, FuncID2: 22}
+	cf := NewCorpusGort(&phase)
+	pair := &feedback.GortPairInfo{Gid1: 10, Gid2: 20}
 	cf.CoveredConPairs[pair.PairKey()] = pair
 	ctx := newOpCancelOnCheck(0)
 	ctx.shouldCancel = func() bool { return len(co.SusConPairs) >= 17 }
 	co.setContext(ctx)
 
-	co.TryEndPreExecForFunc(cf)
+	co.TryEndPreExec(cf)
 
 	if ctx.Err() != context.Canceled {
-		t.Fatal("function OP generation did not reach cancellation")
+		t.Fatal("goroutine OP generation did not reach cancellation")
 	}
 	if got := len(co.SusConPairs); got == 0 || got >= 128 {
 		t.Fatalf("expected cancellation inside pair enumeration, got %d of 128 pairs", got)
@@ -119,37 +117,30 @@ func TestCorpusOpSessionCanceledGenerationReleasesLock(t *testing.T) {
 	co.mu.Unlock()
 }
 
-func TestCorpusOpSessionRetainsFunctionAndSelectSemantics(t *testing.T) {
+func TestCorpusOpSessionRetainsGortAndSelectSemantics(t *testing.T) {
 	phase := uint32(1)
 	co := NewCorpusOp(&phase)
 	co.setContext(context.Background())
 	ops := []*feedback.OpInfo{
-		{OpId: 1, Gid: 10, ObjAddr: 0x100, OpType: feedback.OpTypeClose, ObjKind: feedback.OpKindChannel, FuncIDs: []uint64{0, 11, 101}},
-		{OpId: 2, Gid: 20, ObjAddr: 0x100, OpType: feedback.OpTypeClose, ObjKind: feedback.OpKindChannel, FuncIDs: []uint64{22, 202}},
-		{OpId: 3, Gid: 20, ObjAddr: 0x100, OpType: feedback.OpTypeSend, ObjKind: feedback.OpKindChannel, FuncIDs: []uint64{22, 202}, IsSelect: true},
-		{OpId: 4, Gid: 20, ObjAddr: 0x100, OpType: feedback.OpTypeSend, ObjKind: feedback.OpKindChannel, FuncIDs: []uint64{22, 202}},
-		{OpId: 5, Gid: 10, ObjAddr: 0x200, OpType: feedback.OpTypeDone, ObjKind: feedback.OpKindWaitGroup, FuncIDs: []uint64{11, 101}},
-		{OpId: 6, Gid: 20, ObjAddr: 0x200, OpType: feedback.OpTypeAdd, ObjKind: feedback.OpKindWaitGroup, FuncIDs: []uint64{22, 202}},
-		{OpId: 7, Gid: 10, ObjAddr: 0x300, OpType: feedback.OpTypeClose, ObjKind: feedback.OpKindChannel, FuncIDs: []uint64{11, 101}, IsSelect: true},
-		{OpId: 8, Gid: 20, ObjAddr: 0x300, OpType: feedback.OpTypeSend, ObjKind: feedback.OpKindChannel, FuncIDs: []uint64{22, 202}},
+		{OpId: 1, Gid: 10, ObjAddr: 0x100, OpType: feedback.OpTypeClose, ObjKind: feedback.OpKindChannel},
+		{OpId: 2, Gid: 20, ObjAddr: 0x100, OpType: feedback.OpTypeClose, ObjKind: feedback.OpKindChannel},
+		{OpId: 3, Gid: 20, ObjAddr: 0x100, OpType: feedback.OpTypeSend, ObjKind: feedback.OpKindChannel, IsSelect: true},
+		{OpId: 4, Gid: 20, ObjAddr: 0x100, OpType: feedback.OpTypeSend, ObjKind: feedback.OpKindChannel},
+		{OpId: 5, Gid: 10, ObjAddr: 0x200, OpType: feedback.OpTypeDone, ObjKind: feedback.OpKindWaitGroup},
+		{OpId: 6, Gid: 20, ObjAddr: 0x200, OpType: feedback.OpTypeAdd, ObjKind: feedback.OpKindWaitGroup},
+		{OpId: 7, Gid: 10, ObjAddr: 0x300, OpType: feedback.OpTypeClose, ObjKind: feedback.OpKindChannel, IsSelect: true},
+		{OpId: 8, Gid: 20, ObjAddr: 0x300, OpType: feedback.OpTypeSend, ObjKind: feedback.OpKindChannel},
 	}
 	co.Add(ops)
-	if len(co.byFunc[11]) != 3 || len(co.byFunc[101]) != 3 || len(co.byFunc[22]) != 5 || len(co.byFunc[202]) != 5 {
-		t.Fatal("operations must remain indexed under every nonzero stack FuncID")
-	}
-	if _, exists := co.byFunc[0]; exists {
-		t.Fatal("zero FuncID must remain excluded")
-	}
-	cf := NewCorpusFunc(&phase)
-	for _, pair := range []*feedback.SuspiciousPairInfo{
-		{FuncID1: 11, FuncID2: 22},
-		{FuncID1: 101, FuncID2: 202},
+	cf := NewCorpusGort(&phase)
+	for _, pair := range []*feedback.GortPairInfo{
+		{Gid1: 10, Gid2: 20},
 	} {
 		cf.CoveredConPairs[pair.PairKey()] = pair
 	}
 	co.selectNum = 5
 
-	co.TryEndPreExecForFunc(cf)
+	co.TryEndPreExec(cf)
 
 	want := map[string]struct{}{
 		"close-before-close-256-1-2": {},

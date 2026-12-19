@@ -7,7 +7,8 @@ import (
 	"toolkit/pkg/fuzzer"
 )
 
-func Lite(bin, fn string, llevel string, timeout, recovertimeout, fuzztime int, maxworker int, granularity string, disabled inference.Disabled, noEntryReduction bool) {
+func Lite(bin, fn string, llevel string, timeout, recovertimeout, fuzztime int, maxworker int, disabled inference.Disabled, noEntryReduction bool) {
+	index := loadIndex(bin)
 	resCh := make(chan string, 100)
 	logCh := make(chan string, 100)
 	nolimit := make(chan struct{})
@@ -15,7 +16,9 @@ func Lite(bin, fn string, llevel string, timeout, recovertimeout, fuzztime int, 
 	dowork := func(bin string, fn string) {
 		m := fuzzer.Monitor{}
 
-		cfg := fuzzer.NewConfig(bin, fn, logCh, "default")
+		cfg := fuzzer.DefaultConfig()
+		cfg.Bin, cfg.Fn, cfg.LogCh = bin, fn, logCh
+		cfg.TimeoutPolicy, cfg.SSAMode, cfg.SSAIndex = opts.TimeoutPolicy, opts.SSAMode, index
 		cfg.LogLevel = llevel
 		cfg.TimeOut = timeout
 		cfg.RecoverTimeOut = recovertimeout
@@ -23,7 +26,6 @@ func Lite(bin, fn string, llevel string, timeout, recovertimeout, fuzztime int, 
 		cfg.MaxWorker = maxworker
 		cfg.DisabledInference = disabled
 		cfg.DisableEntryReduction = noEntryReduction
-		cfg.Granularity = fuzzer.ParseGranularity(granularity)
 
 		ok, detail := m.Start(cfg, nolimit)
 		var res string

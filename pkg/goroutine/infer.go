@@ -138,20 +138,6 @@ func (gt *GoroutineTracker) DetectGoroutineOverlaps() []*GoroutinePairInfo {
 	return overlaps
 }
 
-// InferAdjacentPairs 基于COVERED对做父子方向邻接推测。
-// 向上：ga.Parent × gb, ga × gb.Parent  (conf=0.5)
-//
-//	goroutine父子是并发关系，parent可能提前退出，因此置信度适中
-//
-// 向下：ga.Children × gb, ga × gb.Children (conf=0.3)
-//
-//	子节点启动时机不确定，与重叠窗口的关系弱于parent方向
-//
-// gid=0参与扩展但不参与最终输出（由PrintGoroutinePairs过滤）
-func (gt *GoroutineTracker) InferAdjacentPairs(observed []*GoroutinePairInfo) []*GoroutinePairInfo {
-	return gt.inferAdjacentPairs(observed, 0)
-}
-
 func (gt *GoroutineTracker) inferAdjacentPairs(observed []*GoroutinePairInfo, disabled inference.Disabled) []*GoroutinePairInfo {
 	if disabled.Has(inference.GParent) && disabled.Has(inference.GChild) {
 		return nil

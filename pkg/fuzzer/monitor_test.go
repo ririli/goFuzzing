@@ -24,7 +24,7 @@ Previous write at 0x00c000012100 by goroutine 8:
 func TestAnalyzeRunValidateCoveredRaceIsAssociated(t *testing.T) {
 	bugs := bug.NewSet()
 	ctx := RunContext{
-		In: Input{gortPair: &feedback.InputGortPair{TryPair: []*feedback.GortPairInfo{
+		In: Input{pairInput: &PairInput{Pairs: []*feedback.GortPairInfo{
 			{Gid1: 20, Gid2: 10},
 		}}},
 		Out: Output{
@@ -35,7 +35,7 @@ func TestAnalyzeRunValidateCoveredRaceIsAssociated(t *testing.T) {
 		},
 	}
 
-	analysis := analyzeRun(ctx, 42, bugs, nil, "", "")
+	analysis := analyzeRunContext(t.Context(), ctx, 42, bugs, nil, "", "")
 	if !analysis.triggered || !analysis.newOracleFinding {
 		t.Fatalf("analysis = triggered:%t new:%t, want both true", analysis.triggered, analysis.newOracleFinding)
 	}
@@ -66,7 +66,7 @@ func TestAnalyzeRunValidateCoveredRaceIsAssociated(t *testing.T) {
 
 func TestAnalyzeRunPreexecRaceTriggersWithoutAssociation(t *testing.T) {
 	bugs := bug.NewSet()
-	analysis := analyzeRun(RunContext{Out: Output{Trace: monitorRaceReport}}, 1, bugs, nil, "", "")
+	analysis := analyzeRunContext(t.Context(), RunContext{Out: Output{Trace: monitorRaceReport}}, 1, bugs, nil, "", "")
 
 	if !analysis.triggered {
 		t.Fatal("pre-execution race should still trigger the bug oracle")
@@ -80,13 +80,13 @@ func TestAnalyzeRunPreexecRaceTriggersWithoutAssociation(t *testing.T) {
 func TestAnalyzeRunRaceWithoutCoveredSignalIsNotAssociated(t *testing.T) {
 	bugs := bug.NewSet()
 	ctx := RunContext{
-		In: Input{gortPair: &feedback.InputGortPair{TryPair: []*feedback.GortPairInfo{
+		In: Input{pairInput: &PairInput{Pairs: []*feedback.GortPairInfo{
 			{Gid1: 10, Gid2: 20},
 		}}},
 		Out: Output{Trace: monitorRaceReport},
 	}
 
-	analysis := analyzeRun(ctx, 2, bugs, nil, "", "")
+	analysis := analyzeRunContext(t.Context(), ctx, 2, bugs, nil, "", "")
 	if !analysis.triggered {
 		t.Fatal("race should trigger independently of scheduling coverage")
 	}
@@ -98,8 +98,8 @@ func TestAnalyzeRunRaceWithoutCoveredSignalIsNotAssociated(t *testing.T) {
 func TestAnalyzeRunDuplicateBugIsNotNewProgress(t *testing.T) {
 	bugs := bug.NewSet()
 	ctx := RunContext{Out: Output{Trace: monitorRaceReport}}
-	first := analyzeRun(ctx, 1, bugs, nil, "", "")
-	second := analyzeRun(ctx, 2, bugs, nil, "", "")
+	first := analyzeRunContext(t.Context(), ctx, 1, bugs, nil, "", "")
+	second := analyzeRunContext(t.Context(), ctx, 2, bugs, nil, "", "")
 
 	if !first.newOracleFinding || second.newOracleFinding {
 		t.Fatalf("new finding flags = first:%t second:%t, want true/false", first.newOracleFinding, second.newOracleFinding)
@@ -111,17 +111,17 @@ func TestAnalyzeRunDuplicateBugIsNotNewProgress(t *testing.T) {
 }
 
 func TestMatchesCoveredInputPairDirection(t *testing.T) {
-	gortInput := Input{gortPair: &feedback.InputGortPair{TryPair: []*feedback.GortPairInfo{
+	gortInput := Input{pairInput: &PairInput{Pairs: []*feedback.GortPairInfo{
 		{Gid1: 20, Gid2: 10},
 	}}}
-	if !matchesCoveredInput(gortInput, []*feedback.CoverageSignal{{
+	if !matchesCoveredInputContext(t.Context(), gortInput, []*feedback.CoverageSignal{{
 		PreID: 10, NextID: 20, Success: true, Kind: feedback.SignalPairCovered,
 	}}, nil) {
 		t.Fatal("goroutine pair matching should be direction-insensitive")
 	}
 
 	opInput := Input{
-		gortPair: &feedback.InputGortPair{},
+		pairInput: &PairInput{},
 		tryOpPair: &feedback.InputOpPair{TryPair: []*feedback.OpPair{{
 			Op1: &feedback.OpInfo{OpId: 11},
 			Op2: &feedback.OpInfo{OpId: 22},
@@ -130,20 +130,20 @@ func TestMatchesCoveredInputPairDirection(t *testing.T) {
 	reversed := []*feedback.CoverageSignal{{
 		PreID: 22, NextID: 11, Success: true, Kind: feedback.SignalOpCovered,
 	}}
-	if matchesCoveredInput(opInput, nil, reversed) {
+	if matchesCoveredInputContext(t.Context(), opInput, nil, reversed) {
 		t.Fatal("operation pair matching should preserve scheduling direction")
 	}
 	forward := []*feedback.CoverageSignal{{
 		PreID: 11, NextID: 22, Success: true, Kind: feedback.SignalOpCovered,
 	}}
-	if !matchesCoveredInput(opInput, nil, forward) {
+	if !matchesCoveredInputContext(t.Context(), opInput, nil, forward) {
 		t.Fatal("matching operation scheduling direction should associate the execution")
 	}
 }
 
 func TestHangCandidateDoesNotFailOrStopSingleCrash(t *testing.T) {
 	bugs := bug.NewSet()
-	analysis := analyzeRun(RunContext{Out: Output{
+	analysis := analyzeRunContext(t.Context(), RunContext{Out: Output{
 		Trace: "panic: test timed out after 30s\n\ngoroutine 1 [running]:\nexample.com/project.TestWork()\n\t/work/project/work_test.go:12 +0x20\n",
 	}}, 3, bugs, nil, "", "")
 
@@ -164,10 +164,10 @@ func TestHangCandidateDoesNotFailOrStopSingleCrash(t *testing.T) {
 
 func TestNilMonitorLoggerDoesNotBlockFindingLogging(t *testing.T) {
 	bugs := bug.NewSet()
-	analysis := analyzeRun(RunContext{Out: Output{Trace: monitorRaceReport}}, 5, bugs, nil, "", "")
+	analysis := analyzeRunContext(t.Context(), RunContext{Out: Output{Trace: monitorRaceReport}}, 5, bugs, nil, "", "")
 	done := make(chan struct{})
 	go func() {
-		logBugFindings(nil, 1, 5, analysis.findings)
+		logBugFindingsContext(t.Context(), nil, 1, 5, analysis.findings)
 		close(done)
 	}()
 
@@ -178,7 +178,7 @@ func TestNilMonitorLoggerDoesNotBlockFindingLogging(t *testing.T) {
 	}
 
 	logCh := make(chan string, 1)
-	sendMonitorLog(logCh, "finding")
+	sendMonitorLogContext(t.Context(), logCh, "finding")
 	if got := <-logCh; got != "finding" {
 		t.Fatalf("logged message = %q, want finding", got)
 	}
@@ -191,7 +191,7 @@ func TestMonitorResultAlwaysHasCallerSafeDetail(t *testing.T) {
 	}
 
 	bugs := bug.NewSet()
-	analysis := analyzeRun(RunContext{Out: Output{Trace: monitorRaceReport}}, 4, bugs, nil, "", "")
+	analysis := analyzeRunContext(t.Context(), RunContext{Out: Output{Trace: monitorRaceReport}}, 4, bugs, nil, "", "")
 	if !shouldStopAfterRun(true, analysis) {
 		t.Fatal("SingleCrash should stop after a race/panic/fatal event")
 	}

@@ -2,16 +2,24 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"toolkit/cmd"
 	"toolkit/internal/inference"
+	"toolkit/pkg/analysis"
+	"toolkit/pkg/fuzzer"
 
 	"github.com/jessevdk/go-flags"
 )
 
 var opts struct {
+	TimeoutPolicy string `long:"timeout-policy" default:"downweight" choice:"downweight" choice:"prune" choice:"off" description:"Two-hop entry timeout policy"`
+	SSAMode       string `long:"ssa-mode" choice:"off" choice:"record" choice:"prune" description:"Static entry filtering (goroutine full/lite default: prune)"`
+	SSAFile       string `long:"ssa-file" description:"Build-specific SSA manifest (full/lite default: .gopie-ssa.json beside the binary)"`
+
 	T           string  `long:"timeout" description:"Instrument single go source file"`
 	RT          string  `long:"recovertimeout" description:"Output instrumented golang source file to the given file. Only allow when instrumenting single golang source file"`
 	FT          string  `long:"fuzztime" description:"per-test total fuzzing session time limit in seconds, 0 = unlimited"`
@@ -26,13 +34,13 @@ var opts struct {
 	Output      string  `long:"output" short:"o" description:"output directory for binary files"`
 	OutDir      string  `long:"outdir" description:"directory for aggregated bug reports (allpanic.txt / alldatarace.txt), default gopieRes"`
 	Resume      bool    `long:"resume" description:"full only: resume first-dispatch coverage from the result directory"`
-	Granularity string  `long:"granularity" description:"fuzzing granularity [goroutine, function]. Overrides FUZZ_MODE env var."`
+	Granularity string  `long:"granularity" description:"fuzzing granularity [goroutine]. Overrides FUZZ_MODE env var."`
 	NoAfterGo   bool    `long:"no-aftergo" description:"Disable AfterGo instrumentation with --task inst in goroutine mode"`
 	TestGroup   *string `long:"test-group" description:"full only: group tests in one binary by regex on their original names"`
 	TestFilter  *string `long:"test-filter" description:"full only: run only tests whose name (without the _1 suffix) matches this regex"`
 	TestRepeat  *string `long:"test-repeat" description:"full with --test-group only: rounds per process (default 1; >1 replays without scheduling)"`
 
-	DisableInference *string `long:"disable-inference" description:"Comma-separated inference rules to disable: g-parent,g-child,g-sibling,g-sibling-all,f-caller,f-callee (full/lite)"`
+	DisableInference *string `long:"disable-inference" description:"Comma-separated inference rules to disable: g-parent,g-child,g-sibling,g-sibling-all (full/lite)"`
 	NoEntryReduction bool    `long:"no-entry-reduction" description:"Keep ancestor entry targets for comparison (goroutine full/lite)"`
 }
 
@@ -51,15 +59,6 @@ func ParseFlags() {
 	}
 }
 
-// resolveGranularity 解析颗粒度：CLI 标志优先，否则从 FUZZ_MODE 环境变量读取，
-// 最终统一经 cmd.NormalizeGranularity 归一化（大小写不敏感，支持 func 别名，默认 goroutine）。
-func resolveGranularity() string {
-	if opts.Granularity != "" {
-		return cmd.NormalizeGranularity(opts.Granularity)
-	}
-	return cmd.NormalizeGranularity(os.Getenv("FUZZ_MODE"))
-}
-
 func testFilterValue(filter *string) string {
 	if filter == nil {
 		return ""
@@ -67,13 +66,31 @@ func testFilterValue(filter *string) string {
 	return *filter
 }
 
+func loadIndex(bin string) *analysis.Index {
+	if opts.SSAMode == "" || opts.SSAMode == "off" {
+		return nil
+	}
+	path := opts.SSAFile
+	if path == "" {
+		path = filepath.Join(filepath.Dir(bin), ".gopie-ssa.json")
+	}
+	index, err := analysis.Load(path, bin)
+	if err != nil {
+		fmt.Printf("[SSA_UNKNOWN] bin=%q reason=%q keeping entries\n", bin, err)
+	}
+	return index
+}
+
 func main() {
 	ParseFlags()
-	if opts.NoEntryReduction && (resolveGranularity() != "goroutine" || (opts.TASK != "full" && opts.TASK != "lite")) {
+	if err := cmd.ValidateGranularity(opts.Granularity); err != nil {
+		log.Fatal(err)
+	}
+	if opts.NoEntryReduction && opts.TASK != "full" && opts.TASK != "lite" {
 		fmt.Fprintln(os.Stderr, "--no-entry-reduction requires goroutine granularity and --task full or lite")
 		os.Exit(1)
 	}
-	if opts.NoAfterGo && (opts.TASK != "inst" || resolveGranularity() != "goroutine") {
+	if opts.NoAfterGo && opts.TASK != "inst" {
 		fmt.Fprintln(os.Stderr, "--no-aftergo requires --task inst in goroutine mode")
 		os.Exit(1)
 	}
@@ -151,17 +168,40 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	granularity := resolveGranularity()
-	fmt.Printf("[FUZZ] Granularity mode: %s\n", granularity)
+	fmt.Printf("[FUZZ] Granularity mode: goroutine\n")
 
 	if opts.TASK == "full" || opts.TASK == "lite" {
 		fmt.Printf("[FUZZ] Disabled inference: %q\n", disabled.String())
-		if granularity == "goroutine" {
-			fmt.Printf("[FUZZ] Instance entry reduction: %t\n", !opts.NoEntryReduction)
-		}
+		fmt.Printf("[FUZZ] Instance entry reduction: %t\n", !opts.NoEntryReduction)
 	}
 
+	if opts.SSAMode == "" {
+		opts.SSAMode = "off"
+		if opts.TASK == "full" || opts.TASK == "lite" {
+			opts.SSAMode = fuzzer.DefaultSSAMode
+		}
+	}
+	if opts.TimeoutPolicy != "downweight" || opts.SSAMode != "off" {
+		if opts.TASK != "full" && opts.TASK != "lite" {
+			log.Fatal("entry policies require goroutine full/lite")
+		}
+	}
+	var manifest *analysis.Manifest
+	if opts.SSAFile != "" && (opts.TASK == "inst" || opts.TASK == "bins") {
+		var err error
+		manifest, err = analysis.ForStage(opts.SSAFile, opts.PATH, opts.TASK == "inst")
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
 	switch opts.TASK {
+	case "analyze":
+		if opts.PATH == "" || opts.SSAFile == "" {
+			log.Fatal("analyze requires --path and --ssa-file")
+		}
+		if err := analysis.Analyze(opts.PATH, opts.SSAFile); err != nil {
+			log.Fatal(err)
+		}
 	case "lite":
 		var timeout, rtimeout, fuzztime int64
 		var maxworker int
@@ -178,7 +218,7 @@ func main() {
 			max, _ := strconv.ParseInt(opts.MaxWoker, 10, 32)
 			maxworker = int(max)
 		}
-		Lite(opts.PATH, opts.Fn, opts.LL, int(timeout), int(rtimeout), int(fuzztime), maxworker, granularity, disabled, opts.NoEntryReduction)
+		Lite(opts.PATH, opts.Fn, opts.LL, int(timeout), int(rtimeout), int(fuzztime), maxworker, disabled, opts.NoEntryReduction)
 	case "full":
 		var timeout, rtimeout, fuzztime int64
 		if opts.RT != "" {
@@ -195,7 +235,7 @@ func main() {
 			max, _ := strconv.ParseInt(opts.MaxWoker, 10, 32)
 			maxworker = int(max)
 		}
-		if err := Full(opts.PATH, opts.LL, opts.Feature, seed, maxworker, int(timeout), int(rtimeout), int(fuzztime), granularity, opts.OutDir, opts.TestGroup, testFilterValue(opts.TestFilter), repeat, disabled, opts.NoEntryReduction, opts.Resume); err != nil {
+		if err := Full(opts.PATH, opts.LL, opts.Feature, seed, maxworker, int(timeout), int(rtimeout), int(fuzztime), opts.OutDir, opts.TestGroup, testFilterValue(opts.TestFilter), repeat, disabled, opts.NoEntryReduction, opts.Resume); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -207,15 +247,30 @@ func main() {
 		if opts.LeakCheck != "" {
 			pos = opts.LeakCheck
 		}
-		if err := Inst(paths, pos, granularity, opts.NoAfterGo); err != nil {
+		if err := Inst(paths, pos, opts.NoAfterGo, manifest); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
+		}
+		if manifest != nil {
+			if err := manifest.FinishInstrumentation(opts.SSAFile); err != nil {
+				log.Fatal(err)
+			}
 		}
 	case "bins":
 		paths := cmd.ListFiles(opts.PATH, func(s string) bool {
 			return strings.HasSuffix(s, "_test.go")
 		})
-		Bins(paths, opts.Output)
+		built := Bins(paths, opts.Output)
+		if manifest != nil {
+			for _, bin := range built {
+				if err := manifest.AddBinary(bin); err != nil {
+					log.Fatal(err)
+				}
+			}
+			if err := manifest.Save(opts.SSAFile); err != nil {
+				log.Fatal(err)
+			}
+		}
 	default:
 		fmt.Println("error argument" + " " + opts.TASK)
 	}

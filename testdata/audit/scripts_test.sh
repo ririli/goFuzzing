@@ -59,6 +59,17 @@ expect 2 bash tool/scripts/run_full.sh --bin-dir bins --out-dir out --timeout -1
 echo retained > out/allpanic.txt
 expect 1 bash tool/scripts/run_full.sh --bin-dir empty --out-dir out
 grep -q retained out/allpanic.txt
-mkdir -p projects/DEMO/demo projects/DEMO/demoF projects/DEMO/demoG
-expect 1 bash tool/scripts/do_run_full.sh DEMO --gopie-root tool --projects-root projects --bin-dir-f bins --bin-dir-g bins
-echo 'PASS: shell syntax, discovery/build failures, fatal reports, relative paths, continuation, validation, empty input, shared binary rejection'
+expect 2 bash tool/scripts/run_full.sh --bin-dir bins --out-dir out --granularity function
+grep -q retained out/allpanic.txt
+[[ $(wc -l < "$CALLS") == 4 ]]
+source tool/scripts/serial_queue.sh
+EXP_ROOT="$work/queue"
+mkdir -p "$EXP_ROOT/state"
+[[ $(queue_steps | grep -c ':G$') == 8 ]]
+[[ $(queue_steps | wc -l) == 8 ]]
+expect 1 resolve_paths DEMO demo F
+touch "$EXP_ROOT/state/demoF.prepared"
+expect 1 check_queue_state
+touch "$EXP_ROOT/state/demoF.done"
+expect 0 check_queue_state
+echo 'PASS: shell syntax, discovery/build failures, fatal reports, relative paths, continuation, validation, empty input, G-only queue'

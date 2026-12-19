@@ -17,10 +17,6 @@ var (
 type SelectPass struct {
 }
 
-func RunSelectPass(in, out string) error {
-	return runFilePass(&SelectPass{}, in, out)
-}
-
 func (p *SelectPass) Before(iCtx *inst.InstContext) {
 	iCtx.SetMetadata(SelectInstNeed, false)
 }
@@ -55,7 +51,7 @@ func (p *SelectPass) GetPreApply(iCtx *inst.InstContext) func(*astutil.Cursor) b
 				switch concrete := comm.Comm.(type) {
 				case *ast.SendStmt: // send
 					id := iCtx.GetNewOpId()
-					Add(concrete.Pos(), id)
+
 					// Capture the address while Go evaluates this select operand.
 					// Re-evaluating the channel in the chosen body changes side effects.
 					addr := ast.NewIdent(fmt.Sprintf("_select_addr_%d", id))

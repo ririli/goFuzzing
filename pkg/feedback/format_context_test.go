@@ -38,8 +38,6 @@ func TestFeedbackParsersContextEquivalent(t *testing.T) {
 		"{TIMEOUT_OP} {1, 2}",
 		`[GORT_EDGE] {"parent":0,"child":10,"count":2}`,
 		"[GORT_EDGE] invalid-json",
-		`[FUNC_EDGE] {"caller":3,"callee":7,"count":1}`,
-		"[FUNC_EDGE] invalid-json",
 	}, "\n")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -48,11 +46,6 @@ func TestFeedbackParsersContextEquivalent(t *testing.T) {
 	gotSignals, gotOpSignals := ParseSignalsContext(ctx, input)
 	if !reflect.DeepEqual(gotSignals, wantSignals) || !reflect.DeepEqual(gotOpSignals, wantOpSignals) {
 		t.Fatal("context changed signal parsing")
-	}
-	wantStd, wantOps, wantErr := ParseStdPairs(input)
-	gotStd, gotOps, gotErr := ParseStdPairsContext(ctx, input)
-	if !reflect.DeepEqual(gotStd, wantStd) || !reflect.DeepEqual(gotOps, wantOps) || !reflect.DeepEqual(gotErr, wantErr) {
-		t.Fatal("context changed function pair/operation parsing")
 	}
 	wantGort, wantOps, wantErr := ParseGortPairs(input)
 	gotGort, gotOps, gotErr := ParseGortPairsContext(ctx, input)
@@ -63,11 +56,6 @@ func TestFeedbackParsersContextEquivalent(t *testing.T) {
 	gotGortEdges, gotErr := ParseGortEdgesContext(ctx, input)
 	if !reflect.DeepEqual(gotGortEdges, wantGortEdges) || gotErr.Error() != wantErr.Error() {
 		t.Fatal("context changed goroutine edge/error parsing")
-	}
-	wantFuncEdges, wantErr := ParseFuncEdges(input)
-	gotFuncEdges, gotErr := ParseFuncEdgesContext(ctx, input)
-	if !reflect.DeepEqual(gotFuncEdges, wantFuncEdges) || gotErr.Error() != wantErr.Error() {
-		t.Fatal("context changed function edge/error parsing")
 	}
 }
 
@@ -83,14 +71,6 @@ func TestFeedbackParsersCancelDuringLineScan(t *testing.T) {
 			t.Fatalf("got %d pairs, %d ops, cancellation=%v", len(pairs), len(ops), ctx.Err())
 		}
 	})
-	t.Run("function pairs", func(t *testing.T) {
-		ctx := cancelParserAfter(2)
-		defer ctx.cancel()
-		pairs, ops, err := ParseStdPairsContext(ctx, "[COVERED] 1,2|:1,:2|1|observed;\n"+suffix)
-		if len(pairs) != 1 || len(ops) != 0 || !errors.Is(err, context.Canceled) {
-			t.Fatalf("got %d pairs, %d ops, error=%v", len(pairs), len(ops), err)
-		}
-	})
 	t.Run("goroutine pairs", func(t *testing.T) {
 		ctx := cancelParserAfter(2)
 		defer ctx.cancel()
@@ -103,14 +83,6 @@ func TestFeedbackParsersCancelDuringLineScan(t *testing.T) {
 		ctx := cancelParserAfter(2)
 		defer ctx.cancel()
 		edges, err := ParseGortEdgesContext(ctx, "[GORT_EDGE] {\"parent\":0,\"child\":1,\"count\":1}\n"+suffix)
-		if len(edges) != 1 || !errors.Is(err, context.Canceled) {
-			t.Fatalf("got %d edges, error=%v", len(edges), err)
-		}
-	})
-	t.Run("function edges", func(t *testing.T) {
-		ctx := cancelParserAfter(2)
-		defer ctx.cancel()
-		edges, err := ParseFuncEdgesContext(ctx, "[FUNC_EDGE] {\"caller\":1,\"callee\":2,\"count\":1}\n"+suffix)
 		if len(edges) != 1 || !errors.Is(err, context.Canceled) {
 			t.Fatalf("got %d edges, error=%v", len(edges), err)
 		}

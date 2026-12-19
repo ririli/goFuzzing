@@ -63,7 +63,6 @@ type Evidence struct {
 	GroupMembers string
 	Replay       ReplayProgress
 	// PairInput/PairCovered 为中性的并发对字段，
-	// goroutine 与 function 两种粒度共用。
 	PairInput     string
 	OpInput       string
 	SpawnInput    string

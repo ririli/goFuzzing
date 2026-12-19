@@ -11,16 +11,16 @@ import (
 // so scripts/benchmark_fuzzer.sh can run them against both revisions.
 func BenchmarkCorpusPerformance(b *testing.B) {
 	for _, n := range []int{1000, 2000, 4000} {
-		b.Run(fmt.Sprintf("AddFunctionPairs/%d", n), func(b *testing.B) {
-			pairs := make([]*feedback.SuspiciousPairInfo, n)
+		b.Run(fmt.Sprintf("AddGortPairs/%d", n), func(b *testing.B) {
+			pairs := make([]*feedback.GortPairInfo, n)
 			for i := range pairs {
-				pairs[i] = &feedback.SuspiciousPairInfo{FuncID1: uint64(i + 1), FuncID2: uint64(n + 1), Confidence: 1, IsObserved: true}
+				pairs[i] = &feedback.GortPairInfo{Gid1: uint64(i + 1), Gid2: uint64(n + 1), Confidence: 1, IsObserved: true}
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				phase := uint32(0)
-				corpus := NewCorpusFunc(&phase)
+				corpus := NewCorpusGort(&phase)
 				corpus.AddPair(pairs)
 				if len(corpus.CoveredConPairs) != n {
 					b.Fatal("candidate count changed")
@@ -29,12 +29,12 @@ func BenchmarkCorpusPerformance(b *testing.B) {
 		})
 	}
 	for _, count := range []int{1, 64} {
-		b.Run(fmt.Sprintf("SelectFunctionPairs/100000/top%d", count), func(b *testing.B) {
+		b.Run(fmt.Sprintf("SelectGortPairs/100000/top%d", count), func(b *testing.B) {
 			phase := uint32(1)
-			corpus := NewCorpusFunc(&phase)
+			corpus := NewCorpusGort(&phase)
 			corpus.selectNum = count
 			for i := 0; i < 100000; i++ {
-				pair := &feedback.SuspiciousPairInfo{FuncID1: uint64(i + 1), FuncID2: 100001, Confidence: float64(i%10) / 10}
+				pair := &feedback.GortPairInfo{Gid1: uint64(i + 1), Gid2: 100001, Confidence: float64(i%10) / 10}
 				corpus.SusConPairs[pair.PairKey()] = pair
 			}
 			b.ReportAllocs()

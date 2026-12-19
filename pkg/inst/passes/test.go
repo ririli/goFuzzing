@@ -19,18 +19,12 @@ import (
 )
 
 type TestPass struct {
-	Pos string
-	// Granularity 取值 "goroutine" 或 "function"。
-	// 构造方必须先经 cmd.NormalizeGranularity（或等价的 fuzzer.ParseGranularity）归一化，
-	// 本 pass 内部仅对归一化后的值做精确比较。
-	Granularity string
-	groupTests  []string
+	Pos        string
+	groupTests []string
 }
 
 var (
 	TestNeedInst = "NEED_TEST_INST"
-	// GortImportName/GortImportPath 定义在 global.go，
-	// FuncImportName/FuncImportPath、OperationImportName/OperationImportPath 同理
 )
 
 func (p *TestPass) Before(ctx *inst.InstContext) {
@@ -45,11 +39,7 @@ func (p *TestPass) After(ctx *inst.InstContext) {
 		return
 	}
 	inst.AddImport(ctx.FS, ctx.AstFile, OperationImportName, OperationImportPath)
-	if p.Granularity == "function" {
-		inst.AddImport(ctx.FS, ctx.AstFile, FuncImportName, FuncImportPath)
-	} else {
-		inst.AddImport(ctx.FS, ctx.AstFile, GortImportName, GortImportPath)
-	}
+	inst.AddImport(ctx.FS, ctx.AstFile, GortImportName, GortImportPath)
 	if len(p.groupTests) > 0 {
 		p.addGroupEntry(ctx)
 	}
@@ -109,9 +99,6 @@ func (p *TestPass) addGroupEntry(ctx *inst.InstContext) {
 		}))
 	}
 	mode := "goroutine"
-	if p.Granularity == "function" {
-		mode = "function"
-	}
 	entry := testgroup.EntryPrefix + strconv.FormatUint(hash.Hash64(filepath.Base(ctx.File)), 16)
 	ctx.AstFile.Decls = append(ctx.AstFile.Decls,
 		&ast.FuncDecl{
@@ -160,7 +147,7 @@ func cloneBody(fset *token.FileSet, body *ast.BlockStmt) []ast.Stmt {
 	return fallback()
 }
 
-// genTestDecl 根据 Granularity 生成模式专用的 TestXxx_1 包装函数。
+// genTestDecl 生成 TestXxx_1 包装函数。
 func (p *TestPass) genTestDecl(iCtx *inst.InstContext, name string, fn *ast.FuncDecl) *ast.FuncDecl {
 	testname := name + "_1"
 	paramName := "_"
@@ -171,113 +158,57 @@ func (p *TestPass) genTestDecl(iCtx *inst.InstContext, name string, fn *ast.Func
 	// 深拷贝原始函数体语句（避免与原函数共享 AST 节点）
 	testbodylst := cloneBody(iCtx.FS, fn.Body)
 
-	var wrapperStmts []ast.Stmt
-
-	if p.Granularity == "function" {
-		// 函数模式：function + operation
-		wrapperStmts = []ast.Stmt{
-			// gopie_function.EnterMain()
-			&ast.ExprStmt{
-				X: &ast.CallExpr{
-					Fun: &ast.SelectorExpr{
-						X:   &ast.Ident{Name: FuncImportName},
-						Sel: &ast.Ident{Name: "EnterMain"},
-					},
+	wrapperStmts := []ast.Stmt{
+		// gopie_goroutine.EnterMain()
+		&ast.ExprStmt{
+			X: &ast.CallExpr{
+				Fun: &ast.SelectorExpr{
+					X:   &ast.Ident{Name: GortImportName},
+					Sel: &ast.Ident{Name: "EnterMain"},
 				},
 			},
-			// defer gopie_function.ExitMain()
-			&ast.DeferStmt{
-				Call: &ast.CallExpr{
-					Fun: &ast.SelectorExpr{
-						X:   &ast.Ident{Name: FuncImportName},
-						Sel: &ast.Ident{Name: "ExitMain"},
-					},
+		},
+		// defer gopie_goroutine.ExitMain()
+		&ast.DeferStmt{
+			Call: &ast.CallExpr{
+				Fun: &ast.SelectorExpr{
+					X:   &ast.Ident{Name: GortImportName},
+					Sel: &ast.Ident{Name: "ExitMain"},
 				},
 			},
-			// gopie_function.ParseInput()
-			&ast.ExprStmt{
-				X: &ast.CallExpr{
-					Fun: &ast.SelectorExpr{
-						X:   &ast.Ident{Name: FuncImportName},
-						Sel: &ast.Ident{Name: "ParseInput"},
-					},
+		},
+		// gopie_goroutine.ParseInput()
+		&ast.ExprStmt{
+			X: &ast.CallExpr{
+				Fun: &ast.SelectorExpr{
+					X:   &ast.Ident{Name: GortImportName},
+					Sel: &ast.Ident{Name: "ParseInput"},
 				},
 			},
-			// gopie_operation.ParseInput()
-			&ast.ExprStmt{
-				X: &ast.CallExpr{
-					Fun: &ast.SelectorExpr{
-						X:   &ast.Ident{Name: OperationImportName},
-						Sel: &ast.Ident{Name: "ParseInput"},
-					},
+		},
+		// gopie_operation.ParseInput()
+		&ast.ExprStmt{
+			X: &ast.CallExpr{
+				Fun: &ast.SelectorExpr{
+					X:   &ast.Ident{Name: OperationImportName},
+					Sel: &ast.Ident{Name: "ParseInput"},
 				},
 			},
-			// defer gopie_function.PrintFunctionPairs()
-			&ast.DeferStmt{
-				Call: &ast.CallExpr{
-					Fun: &ast.SelectorExpr{
-						X:   &ast.Ident{Name: FuncImportName},
-						Sel: &ast.Ident{Name: "PrintFunctionPairs"},
-					},
+		},
+		// defer gopie_goroutine.PrintGoroutinePairs()
+		&ast.DeferStmt{
+			Call: &ast.CallExpr{
+				Fun: &ast.SelectorExpr{
+					X:   &ast.Ident{Name: GortImportName},
+					Sel: &ast.Ident{Name: "PrintGoroutinePairs"},
 				},
 			},
-		}
-	} else {
-		// goroutine 模式（默认）：goroutine + operation
-		wrapperStmts = []ast.Stmt{
-			// gopie_goroutine.EnterMain()
-			&ast.ExprStmt{
-				X: &ast.CallExpr{
-					Fun: &ast.SelectorExpr{
-						X:   &ast.Ident{Name: GortImportName},
-						Sel: &ast.Ident{Name: "EnterMain"},
-					},
-				},
-			},
-			// defer gopie_goroutine.ExitMain()
-			&ast.DeferStmt{
-				Call: &ast.CallExpr{
-					Fun: &ast.SelectorExpr{
-						X:   &ast.Ident{Name: GortImportName},
-						Sel: &ast.Ident{Name: "ExitMain"},
-					},
-				},
-			},
-			// gopie_goroutine.ParseInput()
-			&ast.ExprStmt{
-				X: &ast.CallExpr{
-					Fun: &ast.SelectorExpr{
-						X:   &ast.Ident{Name: GortImportName},
-						Sel: &ast.Ident{Name: "ParseInput"},
-					},
-				},
-			},
-			// gopie_operation.ParseInput()
-			&ast.ExprStmt{
-				X: &ast.CallExpr{
-					Fun: &ast.SelectorExpr{
-						X:   &ast.Ident{Name: OperationImportName},
-						Sel: &ast.Ident{Name: "ParseInput"},
-					},
-				},
-			},
-			// defer gopie_goroutine.PrintGoroutinePairs()
-			&ast.DeferStmt{
-				Call: &ast.CallExpr{
-					Fun: &ast.SelectorExpr{
-						X:   &ast.Ident{Name: GortImportName},
-						Sel: &ast.Ident{Name: "PrintGoroutinePairs"},
-					},
-				},
-			},
-		}
+		},
 	}
 
-	if p.Granularity != "function" {
-		wrapperStmts = append(wrapperStmts, NewArgCallExpr(GortImportName, "BindSpawnRoot", []ast.Expr{
-			&ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(testname)},
-		}))
-	}
+	wrapperStmts = append(wrapperStmts, NewArgCallExpr(GortImportName, "BindSpawnRoot", []ast.Expr{
+		&ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(testname)},
+	}))
 
 	block := &ast.BlockStmt{
 		List: append(wrapperStmts, testbodylst...),

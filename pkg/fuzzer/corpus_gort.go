@@ -9,33 +9,24 @@ import (
 	"toolkit/pkg/feedback"
 )
 
-// gortSignalKey 生成goroutine调度信号的查找键（仅基于 Gid，不含 CallLoc）
-func gortSignalKey(preID, nextID uint64) string {
-	return pairSignalKey(preID, nextID)
-}
-
 type gortEdgeKey struct {
 	parent uint64
 	child  uint64
 }
 
 // CorpusGort goroutine级别并发对语料库
-// 对标 CorpusPair，但使用 GortPairInfo 替代 SuspiciousPairInfo
 type CorpusGort struct {
 	global            *globalSearch
 	disabledInference inference.Disabled
 	coverage          *pairCoverage
-	spawn             *spawnCorpus
 	entry             *entryCorpus
 	sessionWork
 	mu              sync.RWMutex
 	CoveredConPairs map[string]*feedback.GortPairInfo // 已覆盖的goroutine并发对 (Rule 0直接观测)
 	SusConPairs     map[string]*feedback.GortPairInfo // 可疑的goroutine并发对 (Rule 1-4推测)
-	InfeasiblePairs map[string]*feedback.GortPairInfo // 无法覆盖的goroutine并发对 (超时过多或已完成)
 	TryPairs        map[string]*feedback.GortPairInfo // 本轮fuzzing输入的goroutine并发对
-	pairTimeouts    map[string]int                    // pairKey -> 累计超时次数
 	attempts        map[string]uint64                 // dispatch count, including executions without signals
-	selectNum       int                               // 从 SusConPairs 选取的数量，初始=1，自适应调整（上限64）
+	selectNum       int                               // 从 SusConPairs 选取的数量，mu 每次选取一个目标
 	parents         map[uint64]map[uint64]struct{}    // child gid -> observed parent gids
 	children        map[uint64]map[uint64]struct{}    // parent gid -> observed child gids
 	edgeHits        map[gortEdgeKey]uint64            // 边 -> 动态出现次数
@@ -54,9 +45,7 @@ func NewCorpusGort(phase *uint32) *CorpusGort {
 	p := CorpusGort{}
 	p.CoveredConPairs = make(map[string]*feedback.GortPairInfo)
 	p.SusConPairs = make(map[string]*feedback.GortPairInfo)
-	p.InfeasiblePairs = make(map[string]*feedback.GortPairInfo)
 	p.TryPairs = make(map[string]*feedback.GortPairInfo)
-	p.pairTimeouts = make(map[string]int)
 	p.parents = make(map[uint64]map[uint64]struct{})
 	p.children = make(map[uint64]map[uint64]struct{})
 	p.edgeHits = make(map[gortEdgeKey]uint64)
@@ -69,52 +58,12 @@ func NewCorpusGort(phase *uint32) *CorpusGort {
 	return &p
 }
 
-// Get 获取 TryPairs 作为 InputGortPair 返回
-func (p *CorpusGort) Get() *feedback.InputGortPair {
-	if atomic.LoadUint32(p.phase) == uint32(0) {
-		return nil
-	}
-	if !p.lock(&p.mu) {
-		return nil
-	}
-	defer p.mu.Unlock()
-
-	if p.attempts == nil {
-		p.attempts = make(map[string]uint64)
-	}
-	if len(p.SusConPairs) > 0 {
-		p.RefillTryPairs()
-	}
-	result := make([]*feedback.GortPairInfo, 0, len(p.TryPairs))
-	for key, pair := range p.TryPairs {
-		if p.canceled() {
-			return nil
-		}
-		result = append(result, pair)
-		p.attempts[key]++
-	}
-
-	return &feedback.InputGortPair{
-		TryPair: result,
-	}
-}
-
-// --- PairCorpus 接口方法 ---
-
 // SetRandom makes RefillTryPairs draw uniformly from the candidate pool.
 func (p *CorpusGort) SetRandom(seed int64) {
 	p.setRandom(seed)
 }
 
-// GetInput 实现了 PairCorpus 接口。
 func (p *CorpusGort) GetInput() *PairInput {
-	if p.entry == nil && p.spawn == nil {
-		gp := p.Get()
-		if gp == nil || len(gp.TryPair) == 0 {
-			return nil
-		}
-		return &PairInput{Pairs: gortToConcurrencyPairsContext(p.ctx, gp.TryPair)}
-	}
 	if p.InPreExec() || !p.lock(&p.mu) {
 		return nil
 	}
@@ -123,48 +72,13 @@ func (p *CorpusGort) GetInput() *PairInput {
 	return p.selectBatch()
 }
 
-// AddConcurrencyPairs 实现了 PairCorpus 接口。转换后委托给 AddPair。
-func (p *CorpusGort) AddConcurrencyPairs(pairs []feedback.ConcurrencyPair) {
-	p.AddPair(toGortPairsContext(p.ctx, pairs))
-}
-
-// AddConcurrencyEdges 实现了 PairCorpus 接口。转换后委托给 AddGortEdges。
-func (p *CorpusGort) AddConcurrencyEdges(edges []feedback.ConcurrencyEdge) int {
-	gortEdges := make([]*feedback.GortEdge, 0, len(edges))
-	for _, e := range edges {
-		if p.canceled() {
-			return 0
-		}
-		if ge, ok := e.(*feedback.GortEdge); ok {
-			gortEdges = append(gortEdges, ge)
-		}
-	}
-	return p.AddGortEdges(gortEdges)
-}
-
-// OnCoveredByOp 实现了 PairCorpus 接口。
-func (p *CorpusGort) OnCoveredByOp(opCorpus *CorpusOp, pairs []feedback.ConcurrencyPair) {
-	opCorpus.OnGortCovered(toGortPairsContext(p.ctx, pairs))
-}
-
-// OnPreExecEnd 实现了 PairCorpus 接口：goroutine 模式从已覆盖对生成 OP 种子。
+// OnPreExecEnd 从已覆盖对生成 OP 种子。
 func (p *CorpusGort) OnPreExecEnd(opCorpus *CorpusOp) {
 	opCorpus.TryEndPreExec(p)
 }
 
-// InPreExec 实现了 PairCorpus 接口。
 func (p *CorpusGort) InPreExec() bool {
 	return atomic.LoadUint32(p.phase) == 0
-}
-
-// ModeName 实现了 PairCorpus 接口。
-func (p *CorpusGort) ModeName() string {
-	return "goroutine"
-}
-
-// ApplyConcurrencySignals 实现了 PairCorpus 接口。封装 ApplySignals。
-func (p *CorpusGort) ApplyConcurrencySignals(signals []*feedback.CoverageSignal) []feedback.ConcurrencyPair {
-	return gortToConcurrencyPairsContext(p.ctx, p.ApplySignals(signals))
 }
 
 // AddPair 添加goroutine并发对到对应集合
@@ -206,8 +120,7 @@ func (p *CorpusGort) addPairs(feedPair []*feedback.GortPairInfo) []*feedback.Gor
 			if len(indexes.covered.byIDs[signalKey]) > 0 {
 				continue
 			}
-			indexes.suspects.remove(&p.sessionWork, signalKey, p.pairTimeouts, p.TryPairs)
-			indexes.infeasible.remove(&p.sessionWork, signalKey, nil, nil)
+			indexes.suspects.remove(&p.sessionWork, signalKey, p.TryPairs)
 			if p.canceled() {
 				return newlyObserved
 			}
@@ -217,8 +130,7 @@ func (p *CorpusGort) addPairs(feedPair []*feedback.GortPairInfo) []*feedback.Gor
 			if p.global != nil {
 				continue
 			}
-			if len(indexes.covered.byIDs[signalKey]) > 0 ||
-				len(indexes.infeasible.byIDs[signalKey]) > 0 {
+			if len(indexes.covered.byIDs[signalKey]) > 0 {
 				continue
 			}
 			found := false
@@ -354,15 +266,11 @@ func (p *CorpusGort) TryEndPreExec(maxRounds int) {
 	}
 
 	round := atomic.AddUint32(&p.preExecRound, 1)
-	spawnPairs := 0
-	if p.spawn != nil {
-		spawnPairs = p.spawn.count()
-	}
 	entryPairs := 0
 	if p.entry != nil {
 		entryPairs = p.entry.count()
 	}
-	total := len(p.CoveredConPairs) + len(p.SusConPairs) + len(p.edgeHits) + spawnPairs + entryPairs
+	total := len(p.CoveredConPairs) + len(p.SusConPairs) + len(p.edgeHits) + entryPairs
 	if p.global != nil {
 		total += len(p.global.traces) + len(p.global.overlapEvidence)
 	}
@@ -380,14 +288,9 @@ func (p *CorpusGort) TryEndPreExec(maxRounds int) {
 			p.RefillTryPairs()
 		}
 		fmt.Printf("[PRESTAGE] Pre-execution finished, total gort pairs: cover=%d, suspect=%d, topology_edges=%d, aftergo_pairs=%d, entry_groups=%d\n",
-			len(p.CoveredConPairs), len(p.SusConPairs), len(p.edgeHits), spawnPairs, entryPairs)
+			len(p.CoveredConPairs), len(p.SusConPairs), len(p.edgeHits), 0, entryPairs)
 	}
 }
-
-const (
-	gortMaxTimeouts  = 5
-	gortMaxSelectNum = 64
-)
 
 // RefillTryPairs 全量替换 TryPairs，从 SusConPairs 按优先级选取 selectNum 个
 func (p *CorpusGort) RefillTryPairs() {
@@ -421,56 +324,18 @@ func (p *CorpusGort) gortScore(key string) float64 {
 	if !ok {
 		return -1
 	}
-	return gortPairWeight(pair.Confidence, p.attempts[key], p.pairTimeouts[key])
+	return gortPairWeight(pair.Confidence, p.attempts[key])
 }
 
-func gortPairWeight(confidence float64, attempts uint64, timeouts int) float64 {
-	return confidence*10 - float64(timeouts)*2 - float64(attempts)*0.25
+func gortPairWeight(confidence float64, attempts uint64) float64 {
+	return confidence*10 - float64(attempts)*0.25
 }
 
-func (p *CorpusGort) hasSignalPair(pairs map[string]*feedback.GortPairInfo, signalKey string) bool {
-	for _, pair := range pairs {
-		if p.canceled() {
-			return false
-		}
-		if pair != nil && gortSignalKey(pair.Gid1, pair.Gid2) == signalKey {
-			return true
-		}
-	}
-	return false
+func (p *CorpusGort) indexPairsLocked() (*pairIndexes, bool) {
+	return newPairIndexes(&p.sessionWork, p.CoveredConPairs, p.SusConPairs)
 }
 
-func (p *CorpusGort) removeSignalPairs(
-	pairs map[string]*feedback.GortPairInfo,
-	signalKey string,
-	timeouts map[string]int,
-	tryPairs map[string]*feedback.GortPairInfo,
-) {
-	for key, pair := range pairs {
-		if p.canceled() {
-			return
-		}
-		if pair == nil || gortSignalKey(pair.Gid1, pair.Gid2) != signalKey {
-			continue
-		}
-		delete(pairs, key)
-		if timeouts != nil {
-			delete(timeouts, key)
-		}
-		if tryPairs != nil {
-			delete(tryPairs, key)
-		}
-	}
-}
-
-// addInferredPairLocked 添加候选对，除非其无序 gid 对已被覆盖
-// 或已声明不可行。已有可疑对就地升级，
-// 使其调用位置键保持稳定。
-func (p *CorpusGort) indexPairsLocked() (*pairIndexes[*feedback.GortPairInfo], bool) {
-	return newPairIndexes(&p.sessionWork, p.CoveredConPairs, p.SusConPairs, p.InfeasiblePairs)
-}
-
-func (p *CorpusGort) addInferredPairIndexedLocked(indexes *pairIndexes[*feedback.GortPairInfo], gid1, gid2 uint64, confidence float64, sourceType string) bool {
+func (p *CorpusGort) addInferredPairIndexedLocked(indexes *pairIndexes, gid1, gid2 uint64, confidence float64, sourceType string) bool {
 	if p.canceled() {
 		return false
 	}
@@ -482,7 +347,7 @@ func (p *CorpusGort) addInferredPairIndexedLocked(indexes *pairIndexes[*feedback
 	if p.entry != nil {
 		p.entry.addGroup(signalKey, confidence)
 	}
-	if len(indexes.covered.byIDs[signalKey]) > 0 || len(indexes.infeasible.byIDs[signalKey]) > 0 {
+	if len(indexes.covered.byIDs[signalKey]) > 0 {
 		return false
 	}
 
@@ -528,7 +393,7 @@ func (p *CorpusGort) inferFromAnchorLocked(anchor *feedback.GortPairInfo) int {
 	return p.inferFromAnchorIndexedLocked(indexes, anchor)
 }
 
-func (p *CorpusGort) inferFromAnchorIndexedLocked(indexes *pairIndexes[*feedback.GortPairInfo], anchor *feedback.GortPairInfo) int {
+func (p *CorpusGort) inferFromAnchorIndexedLocked(indexes *pairIndexes, anchor *feedback.GortPairInfo) int {
 	if p.canceled() {
 		return 0
 	}
@@ -583,124 +448,7 @@ func (p *CorpusGort) inferFromAnchorIndexedLocked(indexes *pairIndexes[*feedback
 	return changed
 }
 
-// ApplySignals 应用goroutine调度有效性信号
-// 返回本轮新覆盖的 goroutine 对（从 SusConPairs → CoveredConPairs）
-func (p *CorpusGort) ApplySignals(signals []*feedback.CoverageSignal) []*feedback.GortPairInfo {
-	return p.applySignals(signals, nil, false, false)
-}
-
 const instanceCoverageSource = "fuzz_verified_instance"
-
-// Instance coverage is shared with the legacy bookkeeping and operation
-// search, but its mutation uses the matching execution's tree.
-func (p *CorpusGort) applySignals(signals []*feedback.CoverageSignal, instancePairs []pairIDs, instanceHit, instanceTimeout bool) []*feedback.GortPairInfo {
-	if !p.lock(&p.mu) {
-		return nil
-	}
-	defer p.mu.Unlock()
-
-	indexes, ok := p.indexPairsLocked()
-	if !ok {
-		return nil
-	}
-
-	coveredSigKeys := make(map[pairIDs]string)
-	for _, ids := range instancePairs {
-		coveredSigKeys[ids] = instanceCoverageSource
-	}
-	timeoutSigKeys := make(map[pairIDs]struct{})
-	for _, sig := range signals {
-		if p.canceled() {
-			return nil
-		}
-		if sig == nil {
-			continue
-		}
-		if sig.Kind != feedback.SignalPairCovered && sig.Kind != feedback.SignalPairTimeout {
-			continue
-		}
-		sk := unorderedPairIDs(sig.PreID, sig.NextID)
-		if sig.Success {
-			coveredSigKeys[sk] = "fuzz_verified"
-		} else {
-			timeoutSigKeys[sk] = struct{}{}
-		}
-	}
-
-	// 超时计数
-	for sk := range timeoutSigKeys {
-		if p.canceled() {
-			return nil
-		}
-		if _, covered := coveredSigKeys[sk]; covered {
-			continue
-		}
-		for tryKey, tryPair := range indexes.suspects.byIDs[sk] {
-			if p.canceled() {
-				return nil
-			}
-			p.pairTimeouts[tryKey]++
-			if p.pairTimeouts[tryKey] >= gortMaxTimeouts {
-				indexes.infeasible.add(tryKey, tryPair)
-				delete(p.SusConPairs, tryKey)
-				delete(indexes.suspects.byIDs[sk], tryKey)
-				delete(p.pairTimeouts, tryKey)
-				fmt.Printf("[gort_signal] pair %v-%v|%s:%d-%s:%d infeasible after %d timeouts\n",
-					tryPair.Gid1, tryPair.Gid2,
-					tryPair.CallLoc1.File, tryPair.CallLoc1.Line,
-					tryPair.CallLoc2.File, tryPair.CallLoc2.Line,
-					gortMaxTimeouts)
-			}
-		}
-	}
-
-	// Match pending candidates: another worker may have replaced TryPairs.
-	intersection := make(map[string]*feedback.GortPairInfo)
-	for sk := range coveredSigKeys {
-		if p.canceled() {
-			return nil
-		}
-		for key, pair := range indexes.suspects.byIDs[sk] {
-			if p.canceled() {
-				return nil
-			}
-			intersection[key] = pair
-		}
-	}
-
-	if len(coveredSigKeys) == 0 && !instanceHit && (len(timeoutSigKeys) > 0 || instanceTimeout) {
-		p.selectNum *= 2
-		if p.selectNum > gortMaxSelectNum {
-			p.selectNum = gortMaxSelectNum
-		}
-	}
-	var newlyCovered []*feedback.GortPairInfo
-	for key, pair := range intersection {
-		if p.canceled() {
-			return nil
-		}
-		pair.Confidence = 1.0
-		pair.IsObserved = true
-		signalKey := unorderedPairIDs(pair.Gid1, pair.Gid2)
-		pair.SourceType = coveredSigKeys[signalKey]
-		indexes.suspects.remove(&p.sessionWork, signalKey, p.pairTimeouts, p.TryPairs)
-		indexes.infeasible.remove(&p.sessionWork, signalKey, nil, nil)
-		if p.canceled() {
-			return nil
-		}
-		indexes.covered.add(key, pair)
-		newlyCovered = append(newlyCovered, pair)
-	}
-	for _, pair := range newlyCovered {
-		if p.canceled() {
-			return nil
-		}
-		p.inferFromAnchorIndexedLocked(indexes, pair)
-	}
-
-	p.RefillTryPairs()
-	return newlyCovered
-}
 
 // The first edge update after pre-execution retains the original full
 // expansion (pre-execution itself does not expand the fuzzer-side topology).

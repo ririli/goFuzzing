@@ -11,13 +11,16 @@ Usage:
 Options:
   --bin-dir DIR             Directory containing Linux test binaries
   --out-dir DIR             Directory for logs and aggregated reports
-  --granularity MODE        goroutine (default) or function
+  --granularity MODE        goroutine only
   --timeout SECONDS         Per-execution timeout (default: 60)
   --fuzz-time SECONDS       Per-test fuzzing session limit (default: 0, unlimited)
   --recover-timeout SECONDS Recovery timeout (default: 200)
   --feature MODE            full, nosched, random, or mu (default: full)
   --disable-inference LIST  Comma-separated inference rules to disable (default: all enabled)
   --no-entry-reduction      Keep ancestor entry targets for G-mode comparison
+  --timeout-policy MODE     downweight (default), prune or off for two-hop entry timeouts
+  --ssa-mode MODE           prune (G default), record or off for SSA entry filtering
+  --ssa-file FILE           SSA manifest (default: BIN_DIR/.gopie-ssa.json)
   --seed N                  Selection seed for --feature random (default: 1)
   --test-filter REGEX       Run only tests whose original name matches REGEX
   --test-group-bin PATH     Test binary path relative to --bin-dir
@@ -37,6 +40,9 @@ recover_timeout_seconds=200
 feature=""
 disable_inference=""
 no_entry_reduction=false
+timeout_policy=downweight
+ssa_mode=""
+ssa_file=""
 seed=""
 test_filter=""
 group_bin=""
@@ -56,6 +62,9 @@ while (($# > 0)); do
         --disable-inference) disable_inference=${2?missing value for --disable-inference}; shift 2 ;;
         --disable-inference=*) disable_inference=${1#*=}; shift ;;
         --no-entry-reduction) no_entry_reduction=true; shift ;;
+        --timeout-policy) timeout_policy=${2:?missing timeout policy}; shift 2 ;;
+        --ssa-mode) ssa_mode=${2:?missing SSA mode}; shift 2 ;;
+        --ssa-file) ssa_file=${2:?missing SSA file}; shift 2 ;;
         --seed) seed=${2:?missing value for --seed}; shift 2 ;;
         --test-filter) test_filter=${2:?missing value for --test-filter}; shift 2 ;;
         --test-group-bin) group_bin=${2:?missing value for --test-group-bin}; shift 2 ;;
@@ -72,13 +81,27 @@ if [[ -z "$out_dir" ]]; then
     usage >&2
     exit 2
 fi
-if [[ "$granularity" != "goroutine" && "$granularity" != "function" ]]; then
-    echo "ERROR: --granularity must be goroutine or function" >&2
+if [[ "$granularity" != "goroutine" ]]; then
+    echo "ERROR: --granularity must be goroutine" >&2
     exit 2
 fi
-if $no_entry_reduction && [[ "$granularity" != "goroutine" ]]; then
-    echo "ERROR: --no-entry-reduction requires goroutine granularity" >&2
-    exit 2
+
+case "$timeout_policy" in downweight|prune|off) ;; *) echo "Invalid --timeout-policy" >&2; exit 2 ;; esac
+if [[ -z "$ssa_mode" ]]; then
+    ssa_mode=off
+    if [[ "$feature" != mu && "$feature" != nosched ]]; then
+        ssa_mode=prune
+        if [[ -z "$ssa_file" && ! -f "$bin_dir/.gopie-ssa.json" ]]; then
+            echo "WARNING: no SSA manifest in $bin_dir, keeping all entries" >&2
+            ssa_mode=off
+        fi
+    fi
+fi
+case "$ssa_mode" in off|record|prune) ;; *) echo "Invalid --ssa-mode" >&2; exit 2 ;; esac
+policy_args=(--timeout-policy "$timeout_policy" --ssa-mode "$ssa_mode")
+if [[ "$ssa_mode" != off ]]; then
+    ssa_file=${ssa_file:-"$bin_dir/.gopie-ssa.json"}
+    policy_args+=(--ssa-file "$ssa_file")
 fi
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -212,8 +235,26 @@ if $no_entry_reduction; then
     entry_args=(--no-entry-reduction)
 fi
 coverage_required=false
-if [[ "$granularity" == "goroutine" && "$feature" != "mu" && "$feature" != "nosched" ]]; then
+if [[ "$feature" != "mu" && "$feature" != "nosched" ]]; then
     coverage_required=true
+fi
+if $coverage_required; then
+    echo "SSA mode: $ssa_mode, Timeout policy: $timeout_policy"
+    policy_file="$out_dir/.entry-policy"
+    policy="v2 $timeout_policy $ssa_mode"
+    if [[ "$ssa_mode" != off ]]; then
+        digest=$(sha256sum < "$ssa_file") || digest=missing
+        policy+=" $digest"
+        # Include binary identities before trusting even a PROJECT_COMPLETE marker.
+        policy+=" $(sha256sum -- "${bins[@]}" | sha256sum)"
+    fi
+    if $resume && [[ -e "$policy_file" || -e "$out_dir/PROJECT_COMPLETE" || -d "$done_dir" ]]; then
+        if [[ ! -f "$policy_file" || $(cat -- "$policy_file") != "$policy" ]]; then
+            echo "ERROR: --resume requires the same entry policy and SSA build or a fresh --out-dir" >&2
+            exit 2
+        fi
+    fi
+    printf '%s\n' "$policy" > "$policy_file"
 fi
 if $resume && [[ -f "$out_dir/PROJECT_COMPLETE" ]] &&
     { ! $coverage_required || grep -qx 'first_dispatch_checked: true' "$out_dir/PROJECT_COMPLETE"; }; then
@@ -296,6 +337,7 @@ for bin in "${bins[@]}"; do
         "${feature_args[@]}" \
         "${inference_args[@]}" \
         "${entry_args[@]}" \
+        "${policy_args[@]}" \
         "${seed_args[@]}" \
         "${filter_args[@]}" \
         "${group_args[@]}" \

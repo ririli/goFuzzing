@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GoPie 串行实验驱动：按队列顺序（每个项目先 goroutine 后 function）逐步骤执行
+# GoPie 串行实验驱动：按队列顺序逐步骤执行
 # 「重建副本+插桩+编译」->「run_full --resume 长跑」，全部完成后落 ALL_DONE。
 #
 # 常驻运行（由 serial_tick.sh 用 systemd-run --user 拉起，小时级监督只负责重启与汇报）：
@@ -17,6 +17,7 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=/dev/null
 source "$script_dir/serial_queue.sh"
 
+check_queue_state || exit 1
 mkdir -p "$EXP_ROOT/state" "$EXP_ROOT/logs"
 chain_log="$EXP_ROOT/logs/chain.log"
 
@@ -55,7 +56,6 @@ for entry in $(queue_steps); do
     copy_name=${rest%%:*}
     mode=${rest##*:}
     step=$(step_id "$copy_name" "$mode")
-    gran=$(granularity_of "$mode")
 
     if [[ -f "$EXP_ROOT/state/${step}.done" ]]; then
         note "$chain_log" "[$step_index/$total_steps] SKIP $step (already done)"
@@ -70,7 +70,7 @@ for entry in $(queue_steps); do
     out_dir="$RESOLVED_COPY/gopieRes"
     bins_dir="$GOPIE_ROOT/testbins/$step"
 
-    note "$chain_log" "[$step_index/$total_steps] START $step gran=$gran copy=$RESOLVED_COPY"
+    note "$chain_log" "[$step_index/$total_steps] START $step gran=goroutine copy=$RESOLVED_COPY"
 
     if ! bash "$script_dir/prepare_copy.sh" --project-dir "$project_dir" --copy-name "$copy_name" --mode "$mode" \
         >>"$EXP_ROOT/logs/prepare_${step}.out.log" 2>&1; then
@@ -91,7 +91,7 @@ for entry in $(queue_steps); do
     bash "$GOPIE_ROOT/scripts/run_full.sh" \
         --bin-dir "$bins_dir" \
         --out-dir "$out_dir" \
-        --granularity "$gran" \
+        --granularity "goroutine" \
         --timeout "$RUN_TIMEOUT" \
         --fuzz-time "$RUN_FUZZ_TIME" \
         --recover-timeout "$RUN_RECOVER_TIMEOUT" \

@@ -29,12 +29,9 @@ func TestMonitorSessionHelper(t *testing.T) {
 	case "enumerate":
 		fmt.Print(monitorRaceReport)
 		var trace strings.Builder
-		trace.WriteString("[COVERED] 1,2|:10,:20|1.00|observed;\n")
-		// Both functions own all operations through their call stacks. The
-		// original enumeration must attempt 30,000 x 30,000 combinations;
-		// different addresses ensure the regression test uses bounded memory.
+		trace.WriteString("[COVERED] 1,2|a.go:10,b.go:20|1.00|observed;\n")
 		for i := 1; i <= 30000; i++ {
-			fmt.Fprintf(&trace, "[FB]chan: obj=%d; opId=%d; gid=0; op=send; fids=1,2;\n", i, i)
+			fmt.Fprintf(&trace, "[FB]chan: obj=%d; opId=%d; gid=%d; op=send;\n", i, i, 1+i%2)
 		}
 		if _, err := os.Stderr.WriteString(trace.String()); err != nil {
 			t.Fatal(err)
@@ -76,9 +73,8 @@ func TestMonitorDeadlineWhileWaitingForWorkers(t *testing.T) {
 	}
 }
 
-func TestMonitorDeadlineDuringFunctionEnumeration(t *testing.T) {
+func TestMonitorDeadlineDuringGortEnumeration(t *testing.T) {
 	cfg := sessionHelperConfig(t, "enumerate")
-	cfg.Granularity = ModeFunction
 	m := &Monitor{}
 	start := time.Now()
 	failed, detail := m.Start(cfg, nil)
@@ -86,7 +82,7 @@ func TestMonitorDeadlineDuringFunctionEnumeration(t *testing.T) {
 		t.Fatalf("enumeration or worker cleanup exceeded deadline: %s", elapsed)
 	}
 	if atomic.LoadUint32(&cfg.Phase) != 1 {
-		t.Fatal("helper did not reach function corpus generation before deadline")
+		t.Fatal("helper did not reach goroutine corpus generation before deadline")
 	}
 	if !failed || len(detail) < 2 || !strings.Contains(detail[1], "data_race") {
 		t.Fatalf("already recorded finding lost on cancellation: %t, %v", failed, detail)

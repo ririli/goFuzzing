@@ -8,9 +8,10 @@ import (
 	"sync/atomic"
 
 	"toolkit/internal/aftergo"
-	"toolkit/internal/inference"
 	"toolkit/pkg/feedback"
 )
+
+const maxEntryAttempts = 5
 
 type entryWitness struct {
 	left, right []aftergo.Path
@@ -21,8 +22,6 @@ type entryGroup struct {
 	ids        pairIDs
 	confidence float64
 	witnesses  []entryWitness
-	exact      []aftergo.EntryTarget
-	hasExact   bool
 	seeded     bool
 	next       int
 	dispatches uint64
@@ -31,8 +30,8 @@ type entryGroup struct {
 }
 
 type entryAttempt struct {
-	count, timeouts int
-	inFlight        bool
+	count    int
+	inFlight bool
 }
 
 type entryCorpus struct {
@@ -116,7 +115,7 @@ func (p *entryCorpus) addWitness(group *entryGroup, sites map[uint64][]aftergo.P
 			}
 		}
 	}
-	if len(group.witnesses) == 1 && !group.hasExact {
+	if len(group.witnesses) == 1 {
 		p.seenGroups.Add(1)
 	}
 	p.pending[pairSignalKey(group.ids.first, group.ids.second)] = group
@@ -173,33 +172,6 @@ func (p *entryCorpus) group(ids pairIDs, confidence float64) *entryGroup {
 	return group
 }
 
-func (p *entryCorpus) addTarget(target aftergo.EntryTarget, confidence float64, rule inference.Rule) {
-	if !target.Valid() || !p.lock(&p.mu) {
-		return
-	}
-	defer p.mu.Unlock()
-	_, seen := p.tried[target]
-	if p.reduce && target.AncestorPair() {
-		if !seen {
-			p.prune(target)
-		}
-		return
-	}
-	p.coverage.generateSite(entryPairIDs(target), pairOrigin{rule, anchorRendezvous})
-	if seen {
-		return
-	}
-	ids := unorderedPairIDs(target.Left.Site(), target.Right.Site())
-	group := p.group(ids, confidence)
-	if !group.hasExact && len(group.witnesses) == 0 {
-		p.seenGroups.Add(1)
-	}
-	group.hasExact = true
-	group.exact = append(group.exact, target)
-	p.tried[target] = entryAttempt{}
-	p.pending[pairSignalKey(ids.first, ids.second)] = group
-}
-
 func (p *entryCorpus) prune(target aftergo.EntryTarget) bool {
 	if !p.reduce || !target.AncestorPair() {
 		return false
@@ -235,39 +207,11 @@ func (p *entryCorpus) legacyPairsLocked(pairs map[string]*feedback.GortPairInfo)
 		}
 		ids := unorderedPairIDs(pair.Gid1, pair.Gid2)
 		group := p.groups[ids.first][ids.second]
-		if group == nil || len(group.witnesses) == 0 && !group.hasExact {
+		if group == nil || len(group.witnesses) == 0 {
 			legacy[key] = pair
 		}
 	}
 	return legacy
-}
-
-func (p *entryCorpus) get() *aftergo.EntryTarget {
-	if !p.lock(&p.mu) {
-		return nil
-	}
-	defer p.mu.Unlock()
-	for len(p.pending) > 0 {
-		selected, ok := selectPairs(&p.sessionWork, p.pending, 1, func(key string) float64 {
-			group := p.pending[key]
-			return p.groupWeight(group)
-		})
-		if !ok || len(selected) == 0 {
-			return nil
-		}
-		group := selected[0].pair
-		target := p.peek(group)
-		if p.canceled() {
-			return nil
-		}
-		if target == (aftergo.EntryTarget{}) {
-			delete(p.pending, selected[0].key)
-			continue
-		}
-		p.dispatch(group)
-		return &target
-	}
-	return nil
 }
 
 // Cache the next selector while it competes for a batch slot.
@@ -279,8 +223,7 @@ func (p *entryCorpus) peek(group *entryGroup) aftergo.EntryTarget {
 }
 
 func (p *entryCorpus) groupWeight(group *entryGroup) float64 {
-	attempt := p.tried[group.ready]
-	return gortPairWeight(group.confidence, group.dispatches, attempt.timeouts)
+	return gortPairWeight(group.confidence, group.dispatches)
 }
 
 func (p *entryCorpus) dispatch(group *entryGroup) {
@@ -294,12 +237,6 @@ func (p *entryCorpus) dispatch(group *entryGroup) {
 }
 
 func (p *entryCorpus) nextTarget(group *entryGroup) aftergo.EntryTarget {
-	if len(group.exact) > 0 {
-		target := group.exact[0]
-		group.exact[0] = aftergo.EntryTarget{}
-		group.exact = group.exact[1:]
-		return target
-	}
 	for group.next < len(group.witnesses) {
 		if p.canceled() {
 			return aftergo.EntryTarget{}
@@ -331,7 +268,7 @@ func (p *entryCorpus) nextTarget(group *entryGroup) aftergo.EntryTarget {
 			return aftergo.EntryTarget{}
 		}
 		attempt := p.tried[target]
-		weight := gortPairWeight(group.confidence, uint64(attempt.count), attempt.timeouts)
+		weight := gortPairWeight(group.confidence, uint64(attempt.count))
 		if !attempt.inFlight && (best.Left == "" || weight > bestWeight || weight == bestWeight &&
 			(target.Left < best.Left || target.Left == best.Left && target.Right < best.Right)) {
 			best, bestWeight = target, weight
@@ -340,32 +277,27 @@ func (p *entryCorpus) nextTarget(group *entryGroup) aftergo.EntryTarget {
 	return best
 }
 
-func (p *entryCorpus) apply(target aftergo.EntryTarget, status string, learn bool) bool {
+// release returns a mu target to its group up to the dispatch limit.
+func (p *entryCorpus) release(target aftergo.EntryTarget) {
 	if !p.lock(&p.mu) {
-		return false
+		return
 	}
 	defer p.mu.Unlock()
 	attempt, ok := p.tried[target]
 	if !ok || !attempt.inFlight {
-		return false
+		return
 	}
 	attempt.inFlight = false
-	if !learn {
-		status = ""
-	}
-	if status == aftergo.Timeout {
-		attempt.timeouts++
-	}
+
 	p.tried[target] = attempt
 	ids := unorderedPairIDs(target.Left.Site(), target.Right.Site())
 	group := p.groups[ids.first][ids.second]
 	delete(group.retries, target)
-	if status != aftergo.Covered && attempt.count < gortMaxTimeouts {
+	if attempt.count < maxEntryAttempts {
 		if group.retries == nil {
 			group.retries = make(map[aftergo.EntryTarget]struct{})
 		}
 		group.retries[target] = struct{}{}
 		p.pending[pairSignalKey(ids.first, ids.second)] = group
 	}
-	return status == aftergo.Covered
 }

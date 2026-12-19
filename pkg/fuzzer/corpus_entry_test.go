@@ -37,8 +37,8 @@ func TestEntryCorpusPrunesOnlyAncestorInstances(t *testing.T) {
 			t.Fatalf("legacy inputs = %v", legacy)
 		}
 		seen := make(map[aftergo.EntryTarget]bool)
-		for target := pool.get(); target != nil; target = pool.get() {
-			if seen[*target] || !pool.apply(*target, aftergo.Covered, true) {
+		for target := nextEntry(pool); target != nil; target = nextEntry(pool) {
+			if seen[*target] || !pool.tried[*target].inFlight {
 				t.Fatalf("duplicate or unexpected target %s", target)
 			}
 			seen[*target] = true
@@ -76,7 +76,40 @@ func TestEntryCorpusRequiresChainWithinOneExecution(t *testing.T) {
 		{Parent: 3, Child: 5, Site: 30, Seq: 3, Path: c},
 		{Parent: 9, Child: 10, Site: 40, Seq: 1, Path: c.Child(40, 1)},
 	}, nil))
-	if target := pool.get(); target != nil {
+	if target := nextEntry(pool); target != nil {
 		t.Fatalf("target %s assembled from different executions or an incomplete path", target)
 	}
+}
+
+func TestMuRetriesStopAtDispatchLimit(t *testing.T) {
+	root := aftergo.RootPath("Test")
+	a, b := root.Child(1, 1), root.Child(2, 2)
+	pool := newEntryCorpus(t.Context(), true)
+	pool.addTrace(newInstanceTree(t.Context(), []aftergo.EntryEdge{
+		{Parent: 1, Child: 2, Site: 1, Seq: 1, Path: a}, {Parent: 1, Child: 3, Site: 2, Seq: 2, Path: b},
+	}, nil))
+	pool.addGroup(unorderedPairIDs(1, 2), 1)
+	for i := 1; i <= maxEntryAttempts; i++ {
+		target := nextEntry(pool)
+		if target == nil || *target != aftergo.NewEntryTarget(a, b) || nextEntry(pool) != nil {
+			t.Fatalf("dispatch %d: %v", i, target)
+		}
+		pool.release(*target)
+		pool.release(*target)
+	}
+	if got := nextEntry(pool); got != nil {
+		t.Fatalf("unexpected extra dispatch %v", got)
+	}
+}
+
+// Exercise the same selector as the mu worker, without site candidates.
+func nextEntry(pool *entryCorpus) *aftergo.EntryTarget {
+	phase := uint32(1)
+	corpus := NewCorpusGort(&phase)
+	corpus.entry = pool
+	input := corpus.GetInput()
+	if input == nil {
+		return nil
+	}
+	return &input.Entries[0]
 }

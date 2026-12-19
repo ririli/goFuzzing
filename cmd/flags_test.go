@@ -2,19 +2,20 @@ package cmd
 
 import "testing"
 
-func TestNormalizeGranularity(t *testing.T) {
-	cases := map[string]string{
-		"function":  "function",
-		"func":      "function",
-		"FUNCTION":  "function",
-		" Func ":    "function",
-		"goroutine": "goroutine",
-		"":          "goroutine",
-		"bogus":     "goroutine",
-	}
-	for in, want := range cases {
-		if got := NormalizeGranularity(in); got != want {
-			t.Errorf("NormalizeGranularity(%q) = %q, want %q", in, got, want)
+func TestValidateGranularity(t *testing.T) {
+	t.Setenv("FUZZ_MODE", "")
+	for _, value := range []string{"", "goroutine", " Goroutine "} {
+		if err := ValidateGranularity(value); err != nil {
+			t.Fatal(err)
 		}
+	}
+	for _, value := range []string{"function", " Func ", "invalid"} {
+		if ValidateGranularity(value) == nil {
+			t.Errorf("accepted %q", value)
+		}
+	}
+	t.Setenv("FUZZ_MODE", "function")
+	if ValidateGranularity("") == nil || ValidateGranularity("goroutine") != nil {
+		t.Fatal("CLI must override FUZZ_MODE")
 	}
 }
