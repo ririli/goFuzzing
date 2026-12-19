@@ -41,6 +41,7 @@ declare -A PRUNE_DIRS=(
     [etcd]="tools/mod tools/rw-heatmaps tools/testgrid-analysis"
     [prometheus]="compliance documentation/examples/remote_storage internal/tools web/ui/mantine-ui/src/promql/tools"
     [grpc]="cmd/protoc-gen-go-grpc examples gcp/observability interop/observability interop/xds security/advancedtls security/advancedtls/examples stats/opencensus test/tools"
+    [go-ethereum]="cmd/keeper"
 )
 
 log_ts() { date '+%Y-%m-%d %H:%M:%S'; }
@@ -92,8 +93,8 @@ step_id() { printf '%s%s' "$1" "$2"; }
 resolve_paths() {
     local project_dir=$1 copy=$2 mode=$3
     [[ "$mode" == "G" ]] || { echo "BAD MODE: $mode (expect G)" >&2; return 1; }
-    [[ "$project_dir" =~ ^[A-Z0-9_]+$ ]] || { echo "BAD PROJECT_DIR: $project_dir" >&2; return 1; }
-    [[ "$copy" =~ ^[a-z][a-z0-9_]*$ ]] || { echo "BAD COPY NAME: $copy" >&2; return 1; }
+    [[ "$project_dir" =~ ^[A-Z0-9_-]+$ ]] || { echo "BAD PROJECT_DIR: $project_dir" >&2; return 1; }
+    [[ "$copy" =~ ^[a-z][a-z0-9_-]*$ ]] || { echo "BAD COPY NAME: $copy" >&2; return 1; }
 
     RESOLVED_ORIG="$PROJECTS_ROOT/$project_dir/$copy"
     RESOLVED_COPY="$PROJECTS_ROOT/$project_dir/$copy$mode"
