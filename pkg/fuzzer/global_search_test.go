@@ -183,7 +183,8 @@ func TestGlobalCapacityRequiresFullValidMiss(t *testing.T) {
 	root := aftergo.RootPath(t.Name())
 	var edges []aftergo.EntryEdge
 	for i := 1; i <= 13; i++ {
-		edges = append(edges, aftergo.EntryEdge{Parent: 1, Child: i + 1, Site: 10, Seq: i, Path: root.Child(10, i)})
+		// Exercise the 64-target ceiling with 78 distinct site pairs.
+		edges = append(edges, aftergo.EntryEdge{Parent: 1, Child: i + 1, Site: uint64(i), Seq: i, Path: root.Child(uint64(i), i)})
 	}
 	tree := newInstanceTree(t.Context(), edges, nil)
 	for _, test := range []struct {

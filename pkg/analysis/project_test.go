@@ -8,7 +8,50 @@ import (
 )
 
 const indexedProgram = `package sample
-import ("context"; "fmt"; "time"; "inner"; "outside")
+import ("context"; "fmt"; "time"; "inner"; "outside"; "bytes"; "path/filepath"; "os"; "sort")
+type sortable struct{}
+func (sortable) Len()int{return 2}
+func (sortable) Less(i,j int)bool{return i<j}
+func (sortable) Swap(i,j int){first.x++}
+func sorting(){sort.Sort(sortable{})}
+type op interface { run() }
+type left struct{}
+type right struct{}
+func(left)run(){ first.x++ }
+func(right)run(){ second.y++ }
+func getOp() op{return left{}}
+func exercise(flag bool, opaque op){
+ var i op = left{}
+ if flag{i=right{}}
+ go i.run()
+ var j op = left{}
+ if flag {j=opaque}
+ go j.run()
+ k:=getOp()
+ go func(){k.run()}()
+ f:=show
+ if flag{f=callback}
+ go f()
+}
+type storage struct{ data map[int]int; ptr *int; buf []byte }
+var value int
+func (s *storage) initData(){
+ s.data=make(map[int]int)
+ s.ptr=&value
+ s.buf=make([]byte,3)
+}
+func (s *storage) use(){
+ go func(){s.data[0]=2}()
+ go func(){_ = s.data[1]}()
+ go func(){*s.ptr=3}()
+ go func(){_ = value}()
+ go func(){s.buf[0]=1}()
+ go func(){_ = bytes.Count(s.buf,s.buf)}()
+}
+func identity(v *int)(*int,bool){return v,true}
+func viaResult(){p,_:=identity(&first.x);*p=2}
+func walk(){_ = filepath.Walk(filepath.Dir("x"),func(_ string,_ os.FileInfo,_ error)error{ first.x++;return nil })}
+func dates(){_=time.Now().Add(1).Format("abc")}
 type state struct{ stop,changed chan bool; x,y int; a,b *int }
 type alternate state
 func cast(s *alternate){s.x++}
@@ -38,6 +81,10 @@ func add(x []byte){_ = append(x, 1)}
 func convert(x []byte){_ = string(x)}
 func clone(x,y []byte){copy(x,y)}
 func run(){
+ go viaResult()
+ go walk()
+ go dates()
+ go sorting()
  go relay(&first)
  go cast((*alternate)(&first))
  go bulk(make([]state,1),make([]state,1))
@@ -112,6 +159,24 @@ replace outside => ../outside
 		return s
 	}
 	for _, test := range []struct{ a, b, want string }{
+		{"i.run()", "relay(&first)", "direct"},
+		{"i.run()", "func(){second.y++", "direct"},
+		{"i.run()", "relay(&second)", "independent"},
+		{"j.run()", "relay(&second)", "unknown"},
+		{"func(){k.run()", "relay(&first)", "direct"},
+		{"func(){k.run()", "relay(&second)", "independent"},
+		{"f()", "func(){m.y++", "direct"},
+		{"f()", "relay(&first)", "unknown"},
+		{"func(){s.data[", "func(){_ = s.data", "direct"},
+		{"func(){*s.ptr", "func(){_ = value", "direct"},
+		{"func(){s.buf", "func(){_ = bytes.Count", "direct"},
+		{"func(){s.data[", "func(){s.buf", "independent"},
+		{"viaResult()", "relay(&first)", "direct"},
+		{"viaResult()", "relay(&second)", "independent"},
+		{"walk()", "relay(&first)", "direct"},
+		{"dates()", "relay(&first)", "independent"},
+		{"sorting()", "relay(&first)", "direct"},
+		{"sorting()", "relay(&second)", "independent"},
 		{"func(){m.stop<-", "func(){m.changed<-", "independent"},
 		{"func(){m.stop<-", "func(){m.stop=nil", "direct"},
 		{"func(){m.stop<-", "stop(&first)", "direct"},

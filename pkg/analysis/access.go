@@ -13,6 +13,7 @@ import (
 type functionAccess struct {
 	reads, writes []ssa.Value
 	calls         []*ssa.CallCommon
+	returns       []*ssa.Return
 	unknown       Set
 }
 
@@ -27,9 +28,20 @@ func (p *projectIndex) index(fn *ssa.Function) *functionAccess {
 			switch x := ins.(type) {
 			case *ssa.Go:
 				p.launches = append(p.launches, x)
+			case *ssa.Return:
+				f.returns = append(f.returns, x)
+			case *ssa.FieldAddr:
+				p.trackField(x)
+			case *ssa.MakeClosure:
+				fn := x.Fn.(*ssa.Function)
+				for i, v := range x.Bindings {
+					free := fn.FreeVars[i]
+					p.captured[free] = append(p.captured[free], v)
+				}
 			case ssa.CallInstruction:
 				f.calls = append(f.calls, x.Common())
 			case *ssa.Store:
+				p.whole(x.Val.Type(), p.overwritten)
 				// The compiler fills the fresh variadic array before the call
 				// can publish it. Do not conflate these stores across instances.
 				if addr, ok := x.Addr.(*ssa.IndexAddr); ok {
@@ -66,8 +78,8 @@ func (p *projectIndex) index(fn *ssa.Function) *functionAccess {
 					f.reads = append(f.reads, x.X)
 				}
 			case *ssa.Send, *ssa.Select, *ssa.BinOp, *ssa.Panic,
-				*ssa.Jump, *ssa.If, *ssa.Return, *ssa.Phi, *ssa.Extract, *ssa.RunDefers, *ssa.DebugRef,
-				*ssa.Alloc, *ssa.MakeClosure, *ssa.Field, *ssa.FieldAddr,
+				*ssa.Jump, *ssa.If, *ssa.Phi, *ssa.Extract, *ssa.RunDefers, *ssa.DebugRef,
+				*ssa.Alloc, *ssa.Field,
 				*ssa.IndexAddr, *ssa.Slice, *ssa.MakeSlice, *ssa.MakeChan, *ssa.MakeMap,
 				*ssa.MakeInterface, *ssa.ChangeInterface, *ssa.TypeAssert, *ssa.Next:
 				// No additional user-memory access beyond the operands.

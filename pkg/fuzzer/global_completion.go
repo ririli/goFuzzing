@@ -15,44 +15,63 @@ import (
 // globalCompletion owns the frozen main-search universe. A seen value is true
 // only after the pair was included in a successfully started process.
 type globalCompletion struct {
-	filter        entryFilter
-	timeoutPolicy string
-	graph         timeoutGraph
-	timeoutPruned int
-	products      []instanceProduct
-	queue         []instancePair
-	seen          map[instancePair]bool
-	witnesses     map[[32]byte]bool // value is true for witnesses from the main search
-	mainReason    string
-	mainRuns      int32
-	mainHits      int
-	mainSent      int
-	runs          int
-	started       int
-	hits          int
-	timeouts      int
-	unmatched     int
-	interrupted   int
-	elapsed       time.Duration
+	filter            entryFilter
+	timeoutPolicy     string
+	graph             timeoutGraph
+	timeoutPruned     int
+	products          []instanceProduct
+	queue             []instancePair
+	seen              map[instancePair]bool
+	groups            map[pairIDs]bool
+	pool              []siteWitness
+	mainInstances     int
+	mainInstanceHits  int
+	extraInstances    int
+	extraInstanceHits int
+	witnesses         map[[32]byte]bool // value is true for witnesses from the main search
+	mainReason        string
+	mainRuns          int32
+	mainHits          int
+	mainSent          int
+	runs              int
+	started           int
+	hits              int
+	timeouts          int
+	unmatched         int
+	interrupted       int
+	elapsed           time.Duration
 }
 
 func freezeGlobalCompletion(search *globalSearch, started map[instancePair]bool, reason string, runs int32) *globalCompletion {
 	c := &globalCompletion{
 		filter: search.filter, timeoutPolicy: search.timeoutPolicy,
+		groups: maps.Clone(search.groups), pool: search.pool, mainInstances: len(search.instances),
 		seen: make(map[instancePair]bool, len(search.known)), witnesses: maps.Clone(search.traces),
 		mainReason: reason, mainRuns: runs, mainHits: search.uniqueCovered, mainSent: len(started),
 	}
 	c.filter.Counts = maps.Clone(search.filter.Counts)
+	c.filter.SameCounts = maps.Clone(search.filter.SameCounts)
+	c.filter.SitePairs = maps.Clone(search.filter.SitePairs)
 	c.filter.Rejected = maps.Clone(search.filter.Rejected)
+	for _, hit := range search.instances {
+		if hit {
+			c.mainInstanceHits++
+		}
+	}
 	if c.timeoutPolicy == "prune" {
 		c.graph = search.graph
 	}
 	for pair := range search.known {
-		if !started[pair] && c.skipTimeout(pair) {
-			continue
+		sent := started[pair]
+		if !sent {
+			var ok bool
+			pair, ok = c.eligible(context.Background(), pair)
+			if !ok {
+				continue
+			}
 		}
-		c.seen[pair] = started[pair]
-		if !started[pair] {
+		c.seen[pair] = sent
+		if !sent {
 			c.queue = append(c.queue, pair)
 		}
 	}
@@ -65,13 +84,20 @@ func freezeGlobalCompletion(search *globalSearch, started map[instancePair]bool,
 }
 
 // Completion freezes direct observations with the main-search universe.
-func (c *globalCompletion) skipTimeout(p instancePair) bool {
+func (c *globalCompletion) eligible(ctx context.Context, p instancePair) (instancePair, bool) {
 	if c.timeoutPolicy != "prune" || c.graph.hint(p).side == 0 {
-		return false
+		return p, true
+	}
+	var cursor instanceCursor
+	if alt, ok := cursor.pick(ctx, c.pool, entryPairIDs(p.entryTarget()), p, &c.graph); ok {
+		return alt, true
+	}
+	if ctx.Err() != nil {
+		return instancePair{}, false
 	}
 	c.timeoutPruned++
 	c.filter.reject(p.entryTarget())
-	return true
+	return instancePair{}, false
 }
 
 func sortCoverageQueue(queue []instancePair) {
@@ -95,16 +121,46 @@ func (c *globalCompletion) exhausted() bool {
 
 func (c *globalCompletion) next(ctx context.Context) (instancePair, bool) {
 	for len(c.products) > 0 && ctx.Err() == nil {
+		before := c.products[0]
 		pair, ok := c.products[0].next()
 		if !ok {
 			c.products[0] = instanceProduct{}
 			c.products = c.products[1:]
 			continue
 		}
-		if _, seen := c.seen[pair]; seen || !pair.valid() {
-			continue
-		}
-		if c.filter.skip(pair) || c.skipTimeout(pair) {
+		if pair.first.seq == 0 {
+			ids := entryPairIDs(pair.entryTarget())
+			if c.groups[ids] {
+				continue
+			}
+			if before.witness != 0 {
+				var cursor instanceCursor
+				pair, ok = cursor.first(ctx, c.pool, before.witness, ids)
+				if ctx.Err() != nil {
+					c.products[0] = before
+					return instancePair{}, false
+				}
+				if !ok {
+					continue
+				}
+			}
+			if !pair.valid() {
+				continue
+			}
+			if c.filter.skip(pair) {
+				c.groups[ids] = true
+				continue
+			}
+			pair, ok = c.eligible(ctx, pair)
+			if ctx.Err() != nil {
+				c.products[0] = before
+				return instancePair{}, false
+			}
+			c.groups[ids] = true
+			if !ok {
+				continue
+			}
+		} else if _, seen := c.seen[pair]; seen || !pair.valid() {
 			continue
 		}
 		c.seen[pair] = false
@@ -167,6 +223,9 @@ func (c *globalCompletion) record(run RunContext) {
 	for _, pair := range run.completionPairs {
 		c.seen[pair] = true
 		c.started++
+		if pair.first.seq == 0 {
+			c.extraInstances++
+		}
 	}
 	record := func(status string) {
 		switch status {
@@ -181,6 +240,9 @@ func (c *globalCompletion) record(run RunContext) {
 		}
 	}
 	for _, event := range run.entryResults {
+		if event.Status == aftergo.Covered {
+			c.extraInstanceHits++
+		}
 		record(event.Status)
 	}
 	for _, event := range run.spawnResults {
@@ -190,6 +252,7 @@ func (c *globalCompletion) record(run RunContext) {
 
 func (c *globalCompletion) logSummary(sessionID uint32, test, status, reason string) {
 	c.filter.log(sessionID, test, "cumulative")
+	fmt.Printf("[GLOBAL_ENTRY_INSTANCES] session=%d test=%q phase=cumulative distinct=%d covered=%d\n", sessionID, test, c.mainInstances+c.extraInstances, c.mainInstanceHits+c.extraInstanceHits)
 	lateWitnesses := 0
 	for _, main := range c.witnesses {
 		if !main {

@@ -56,17 +56,23 @@ type instanceProduct struct {
 	left, right []instancePoint
 	triangular  bool
 	row, column int
+	// Nonzero for a product of site representatives (one-based pool index).
+	witness int
 }
 
 func (p *instanceProduct) next() (instancePair, bool) {
-	if p.triangular && p.column <= p.row {
-		p.column = p.row + 1
+	offset := 1
+	if p.witness != 0 {
+		offset = 0
+	}
+	if p.triangular && p.column < p.row+offset {
+		p.column = p.row + offset
 	}
 	if p.column >= len(p.right) {
 		p.row++
 		p.column = 0
 		if p.triangular {
-			p.column = p.row + 1
+			p.column = p.row + offset
 		}
 	}
 	if p.row >= len(p.left) || p.column >= len(p.right) {
@@ -144,8 +150,10 @@ func (s *globalSearch) observe(tree instanceTree, pairs []*feedback.GortPairInfo
 			}
 			previous = point
 		}
+		w, sites := groupEntries(entries)
+		s.pool = append(s.pool, w)
 		s.products[structuralEntries] = append(s.products[structuralEntries],
-			instanceProduct{left: entries, right: entries, triangular: true})
+			instanceProduct{left: sites, right: sites, triangular: true, witness: len(s.pool)})
 		if len(hooks) > 0 {
 			s.products[structuralAfterGo] = append(s.products[structuralAfterGo],
 				instanceProduct{left: hooks, right: entries})
@@ -183,8 +191,12 @@ func (s *globalSearch) observe(tree instanceTree, pairs []*feedback.GortPairInfo
 		changed = true
 		s.overlapEvidence[evidence] = true
 		s.overlaps[sites] = append(s.overlaps[sites], overlapWitness{left, right})
-		s.products[overlapEntries] = append(s.products[overlapEntries],
-			instanceProduct{left: left, right: right, triangular: sites.first == sites.second})
+		// Natural overlap changes priority, not the number of targets.
+		var it instanceCursor
+		if pair, ok := it.pick(s.ctx, []siteWitness{bySite}, sites, instancePair{}, nil); ok {
+			s.products[overlapEntries] = append(s.products[overlapEntries],
+				instanceProduct{left: []instancePoint{pair.first}, right: []instancePoint{pair.second}})
+		}
 	}
 	return changed
 }

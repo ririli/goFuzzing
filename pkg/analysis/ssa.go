@@ -95,6 +95,9 @@ func (m *Manifest) analyzeModule(dir string) error {
 			}
 		}
 	}
+	if len(a.launches) > 0 {
+		a.resolveCalls(prog)
+	}
 	for i := 0; i < len(a.launches); i++ {
 		launch := a.launches[i]
 		if m.moduleFor(prog.Fset.PositionFor(launch.Pos(), false).Filename) != dir {
@@ -194,6 +197,11 @@ func (a *analyzer) locations(v ssa.Value, env bindings, depth int) Set {
 			}
 			return loc
 		}
+		return a.result(x, 0, env, depth+1)
+	case *ssa.Extract:
+		if call, ok := x.Tuple.(*ssa.Call); ok {
+			return a.result(call, x.Index, env, depth+1)
+		}
 	case *ssa.Phi:
 		out := Set{}
 		for _, edge := range x.Edges {
@@ -213,6 +221,9 @@ func (a *analyzer) locations(v ssa.Value, env bindings, depth int) Set {
 func (a *analyzer) contents(v ssa.Value, env bindings, depth int) Set {
 	if b, ok := env[v]; ok {
 		return b.contents
+	}
+	if f, ok := v.(*ssa.FieldAddr); ok {
+		return a.fieldContents(f, depth)
 	}
 	cell, ok := v.(*ssa.Alloc)
 	if !ok || depth > 32 || a.remaining <= 0 {
@@ -270,8 +281,67 @@ func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *
 	switch fn.Pkg.Pkg.Path() {
 	case "time":
 		switch fn.String() {
-		case "time.Now", "time.Sleep", "time.Since", "time.Until", "time.After":
+		case "time.Now", "time.Sleep", "time.Since", "time.Until", "time.After",
+			"(time.Time).Add", "(time.Time).AddDate", "(time.Time).Clock", "(time.Time).Date",
+			"(time.Time).Day", "(time.Time).Format", "(time.Time).Hour", "(time.Time).Location",
+			"(time.Time).UnixNano", "(time.Time).IsZero", "(time.Time).Local", "(time.Time).Sub":
 			return s
+		}
+	case "bytes":
+		switch fn.String() {
+		case "bytes.Count", "bytes.Equal", "bytes.Index", "bytes.Contains", "bytes.Compare", "bytes.HasPrefix", "bytes.HasSuffix":
+			for _, arg := range c.Args {
+				a.access(s, arg, env, false)
+			}
+			return s
+		}
+	case "sort":
+		// Only a concrete boxed receiver gives us all three callbacks.
+		if fn.Name() == "Sort" || fn.Name() == "Stable" {
+			if box, ok := c.Args[0].(*ssa.MakeInterface); ok {
+				methods := fn.Prog.MethodSets.MethodSet(box.X.Type())
+				for _, name := range []string{"Len", "Less", "Swap"} {
+					sel := methods.Lookup(nil, name)
+					if sel == nil {
+						return uncertain("external:" + fn.String())
+					}
+					target := fn.Prog.MethodValue(sel)
+					if target == nil || len(target.Params) == 0 {
+						return uncertain("external:" + fn.String())
+					}
+					call := &ssa.CallCommon{Value: target, Args: []ssa.Value{box.X}}
+					for _, param := range target.Params[1:] {
+						call.Args = append(call.Args, param)
+					}
+					a.link(a.call(call, env), s)
+				}
+				return s
+			}
+		}
+	case "path/filepath":
+		switch fn.String() {
+		case "path/filepath.Dir", "path/filepath.Base", "path/filepath.Clean", "path/filepath.EvalSymlinks":
+			return s
+		case "path/filepath.Walk", "path/filepath.WalkDir":
+			// Walk runs the callback synchronously. Its external inputs have
+			// unknown origins; retain the project's actual closure bindings.
+			callback := &ssa.CallCommon{Value: c.Args[1]}
+			if cast, ok := callback.Value.(*ssa.ChangeType); ok {
+				callback.Value = cast.X
+			}
+			if target := callback.StaticCallee(); target != nil {
+				for _, param := range target.Params {
+					callback.Args = append(callback.Args, param)
+				}
+				return a.call(callback, env)
+			}
+		}
+	case "testing":
+		switch fn.String() {
+		case "(*testing.common).Error", "(*testing.common).Errorf", "(*testing.common).Log", "(*testing.common).Logf":
+			if basicFormatArgs(c.Args[len(c.Args)-1]) {
+				return s
+			}
 		}
 	case "context":
 		if fn.String() == "context.Background" || fn.String() == "context.TODO" {
@@ -358,7 +428,7 @@ func (a *analyzer) call(c *ssa.CallCommon, parent bindings) *Summary {
 				return s
 			}
 		}
-		return uncertain("dynamic-or-builtin:" + c.Value.Name())
+		return a.dynamic(c, parent)
 	}
 	if len(fn.Blocks) == 0 || fn.Pkg == nil || !a.packages[fn.Pkg.Pkg] {
 		return a.external(fn, c, parent)

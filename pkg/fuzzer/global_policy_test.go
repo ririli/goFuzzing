@@ -212,6 +212,31 @@ func TestDefaultSSAFilter(t *testing.T) {
 	check(false)
 }
 
+func TestSSACountsSiteGroupsOnce(t *testing.T) {
+	root := aftergo.RootPath("TestGroups")
+	var paths []aftergo.Path
+	for i := 1; i <= 15; i++ {
+		site := uint64(1)
+		if i > 10 {
+			site = 2
+		}
+		paths = append(paths, root.Child(site, i))
+	}
+	f := entryFilter{Mode: "record", index: &analysis.Index{Sites: map[uint64]*analysis.Summary{
+		1: {Writes: analysis.Set{"x": true}}, 2: {Writes: analysis.Set{"y": true}},
+	}}}
+	for i, x := range paths {
+		for _, y := range paths[i+1:] {
+			if f.skip(globalEntry(y, x)) {
+				t.Fatal("record rejected an instance")
+			}
+		}
+	}
+	if len(f.SitePairs) != 3 || f.Counts["direct"] != 2 || f.SameCounts["direct"] != 2 || f.Counts["independent"] != 1 || f.SameCounts["independent"] != 0 {
+		t.Fatalf("wrong site grouping: %+v", f)
+	}
+}
+
 func TestEntryFiltersResume(t *testing.T) {
 	p, _ := globalExample(t)
 	d, h, i, c := p["D"], p["H"], p["I"], p["C"]
@@ -242,6 +267,9 @@ func TestEntryFiltersResume(t *testing.T) {
 	}
 	if err := restored.attach(s); err != nil {
 		t.Fatal(err)
+	}
+	if len(restored.filter.SitePairs) != 1 {
+		t.Fatal("lost site group on resume")
 	}
 	got, _ := restored.dispatch(t.Context())
 	if len(got) != 1 || got[0] != globalEntry(d, h) || restored.timeoutPruned != 1 || restored.filter.Counts["independent"] != 1 || restored.filter.Counts["missing"] != 1 {

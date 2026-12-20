@@ -457,7 +457,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	recordMainStart := func(run *RunContext) {
 		if completeCoverage && run.Out.started && run.globalBatch != nil {
 			for _, assignment := range run.globalBatch.assignments {
-				mainStarted[assignment.target.pair] = true
+				mainStarted[assignment.target.originalPair] = true
 			}
 		}
 	}

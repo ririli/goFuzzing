@@ -9,11 +9,13 @@ import (
 // Rejected is separate from generated/started/covered. Both overlap and
 // structural products can enumerate the same ordered pair of paths.
 type entryFilter struct {
-	Mode     string
-	Digest   string
-	index    *analysis.Index
-	Counts   map[string]int
-	Rejected map[aftergo.EntryTarget]bool
+	Mode       string
+	Digest     string
+	index      *analysis.Index
+	Counts     map[string]int
+	SameCounts map[string]int
+	SitePairs  map[[2]uint64]string
+	Rejected   map[aftergo.EntryTarget]bool
 }
 
 func (f *entryFilter) skip(p instancePair) bool {
@@ -27,9 +29,26 @@ func (f *entryFilter) skip(p instancePair) bool {
 	if f.Mode == "" || f.Mode == "off" {
 		return false
 	}
-	reason := "missing"
-	if f.index != nil {
-		reason = analysis.Decision(f.index.Sites[key.Left.Site()], f.index.Sites[key.Right.Site()])
+	left, right := key.Left.Site(), key.Right.Site()
+	group := [2]uint64{min(left, right), max(left, right)}
+	reason, seen := f.SitePairs[group]
+	if seen {
+		return f.Mode == "prune" && reason == "independent"
+	} else {
+		reason = "missing"
+		if f.index != nil {
+			reason = analysis.Decision(f.index.Sites[left], f.index.Sites[right])
+		}
+		if f.SitePairs == nil {
+			f.SitePairs = make(map[[2]uint64]string)
+		}
+		f.SitePairs[group] = reason
+	}
+	if left == right {
+		if f.SameCounts == nil {
+			f.SameCounts = make(map[string]int)
+		}
+		f.SameCounts[reason]++
 	}
 	if f.Counts == nil {
 		f.Counts = make(map[string]int)
@@ -62,6 +81,18 @@ func (f *entryFilter) log(id uint32, test, phase string) {
 		pruned = f.Counts["independent"]
 	}
 	fmt.Printf("[GLOBAL_SSA] session=%d test=%q phase=%s mode=%s digest=%s raw=%d kept=%d pruned=%d reasons=%v\n", id, test, phase, f.Mode, f.Digest, total, total-pruned, pruned, f.Counts)
+	same, keptGroups := 0, 0
+	cross := make(map[string]int)
+	for reason, n := range f.Counts {
+		same += f.SameCounts[reason]
+		cross[reason] = n - f.SameCounts[reason]
+	}
+	for _, reason := range f.SitePairs {
+		if f.Mode != "prune" || reason != "independent" {
+			keptGroups++
+		}
+	}
+	fmt.Printf("[GLOBAL_SSA_SITES] session=%d test=%q phase=%s same=%d cross=%d groups=%d kept_groups=%d same_reasons=%v cross_reasons=%v\n", id, test, phase, same, total-same, len(f.SitePairs), keptGroups, f.SameCounts, cross)
 }
 
 func (s *globalSearch) configure(cfg *Config) {

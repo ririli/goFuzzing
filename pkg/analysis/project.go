@@ -72,11 +72,15 @@ func (m *Manifest) owns(p *packages.Package) bool {
 // Package declarations give stable names even when the receiver instance
 // cannot be recovered at a go statement. Do not index dependency members.
 type projectIndex struct {
-	packages  map[*types.Package]bool
-	globals   map[*ssa.Global]string
-	fields    map[*types.TypeName][]string
-	functions map[*ssa.Function]*functionAccess
-	launches  []*ssa.Go
+	packages    map[*types.Package]bool
+	globals     map[*ssa.Global]string
+	fields      map[*types.TypeName][]string
+	functions   map[*ssa.Function]*functionAccess
+	launches    []*ssa.Go
+	slots       map[string]*fieldFlow
+	overwritten Set
+	targets     map[*ssa.CallCommon][]*ssa.Function
+	captured    map[*ssa.FreeVar][]ssa.Value
 }
 
 func newProjectIndex(roots []*ssa.Package) *projectIndex {
@@ -85,6 +89,8 @@ func newProjectIndex(roots []*ssa.Package) *projectIndex {
 		globals:   map[*ssa.Global]string{},
 		fields:    map[*types.TypeName][]string{},
 		functions: map[*ssa.Function]*functionAccess{},
+		slots:     map[string]*fieldFlow{}, overwritten: Set{},
+		targets: map[*ssa.CallCommon][]*ssa.Function{}, captured: map[*ssa.FreeVar][]ssa.Value{},
 	}
 	for _, pkg := range roots {
 		if pkg == nil {

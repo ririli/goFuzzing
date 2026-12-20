@@ -128,7 +128,7 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 			key := fmt.Sprintf("%q %d %d %q %d %d %d %q %t", abs, info.Size(), info.ModTime().UnixNano(),
 				feature, seed, timeout, rtimeout, disabled.String(), noEntryReduction)
 			indexes[bin] = loadIndex(bin)
-			key += fmt.Sprintf(" policy-v2 %q %q", opts.TimeoutPolicy, opts.SSAMode)
+			key += fmt.Sprintf(" policy-v3 %q %q", opts.TimeoutPolicy, opts.SSAMode)
 			if indexes[bin] != nil {
 				key += " " + indexes[bin].Digest
 			}

@@ -24,6 +24,9 @@ const (
 
 type globalCandidate struct {
 	pair            instancePair
+	originalPair    instancePair
+	cursor          instanceCursor
+	rotate          bool
 	lane            globalLane
 	order           uint64
 	attempts        int
@@ -80,6 +83,9 @@ type globalSearch struct {
 	products        [globalLaneCount][]instanceProduct
 	untried         [globalLaneCount]int
 	known           map[instancePair]bool
+	pool            []siteWitness
+	groups          map[pairIDs]bool
+	instances       map[aftergo.EntryTarget]bool
 	pending         map[*globalCandidate]bool
 	retired         []*globalCandidate
 	inFlight        map[uint64]*globalBatch
@@ -103,6 +109,7 @@ func newGlobalSearch(ctx context.Context) *globalSearch {
 		traces: make(map[[32]byte]bool), hookNeighbors: make(map[[2]instancePoint]bool),
 		overlapEvidence: make(map[overlapEvidenceKey]bool), overlaps: make(map[pairIDs][]overlapWitness),
 		known: make(map[instancePair]bool), pending: make(map[*globalCandidate]bool),
+		groups: make(map[pairIDs]bool), instances: make(map[aftergo.EntryTarget]bool),
 		inFlight: make(map[uint64]*globalBatch),
 	}
 }
@@ -115,19 +122,40 @@ func (s *globalSearch) refill(lane globalLane) {
 func (s *globalSearch) nextCandidate(lane globalLane) *globalCandidate {
 	for len(s.products[lane]) > 0 && !s.canceled() {
 		product := &s.products[lane][0]
+		before := *product
 		pair, ok := product.next()
 		if !ok {
 			*product = instanceProduct{}
 			s.products[lane] = s.products[lane][1:]
 			continue
 		}
-		if s.known[pair] || !pair.valid() {
+		var cursor instanceCursor
+		if pair.first.seq == 0 {
+			ids := entryPairIDs(pair.entryTarget())
+			if s.groups[ids] {
+				continue
+			}
+			if product.witness != 0 {
+				pair, ok = cursor.first(s.ctx, s.pool, product.witness, ids)
+				if s.canceled() {
+					*product = before
+					return nil
+				}
+				if !ok {
+					continue
+				}
+			}
+			if !pair.valid() {
+				continue
+			}
+			s.groups[ids] = true
+		} else if s.known[pair] || !pair.valid() {
 			continue
 		}
 		if s.filter.skip(pair) {
 			continue
 		}
-		target := &globalCandidate{pair: pair, lane: lane, order: uint64(len(s.known))}
+		target := &globalCandidate{pair: pair, originalPair: pair, cursor: cursor, lane: lane, order: uint64(len(s.known))}
 		s.known[pair] = true
 		s.pending[target] = true
 		s.untried[lane]++
@@ -147,6 +175,7 @@ type rankedGlobalCandidate struct {
 }
 
 func (s *globalSearch) rank(target *globalCandidate) rankedGlobalCandidate {
+	s.selectInstance(target)
 	neighbor := s.neighborWeight(target.pair)
 	base := s.prior(target.pair) * math.Pow(0.8, float64(target.timeouts)) * math.Pow(0.9, float64(target.noSignal))
 	r := rankedGlobalCandidate{target: target, neighbor: neighbor, score: base * neighbor, original: base * neighbor, factor: 1}
@@ -358,6 +387,9 @@ func (s *globalSearch) apply(run *RunContext, traceValid bool, sessionID uint32,
 			}
 		}
 		if pair.first.seq == 0 {
+			if run.Out.started || outcome.status == aftergo.Covered || outcome.status == aftergo.Timeout {
+				s.instances[pair.entryTarget()] = outcome.status == aftergo.Covered
+			}
 			s.timeoutStats.waitMicros += outcome.waitMicros
 			if s.timeoutPolicy != "off" && s.rng == nil {
 				s.graph.observe(pair.entryTarget(), outcome)
@@ -405,6 +437,7 @@ func (s *globalSearch) apply(run *RunContext, traceValid bool, sessionID uint32,
 			target.noSignal++
 		}
 		if outcome.status != aftergo.Covered && target.timeouts < len(s.waitStats) {
+			target.rotate = pair.first.seq == 0
 			s.pending[target] = true
 		}
 		waiter := waitingSide(0)
@@ -435,6 +468,13 @@ func traceReady(trace string) bool {
 func (s *globalSearch) logSummary(sessionID uint32, test string) {
 	s.logEntryStats(sessionID, test)
 	s.filter.log(sessionID, test, "main")
+	hits := 0
+	for _, covered := range s.instances {
+		if covered {
+			hits++
+		}
+	}
+	fmt.Printf("[GLOBAL_ENTRY_INSTANCES] session=%d test=%q phase=main distinct=%d covered=%d\n", sessionID, test, len(s.instances), hits)
 	fmt.Printf("[GLOBAL_SUMMARY] session=%d test=%q witnesses=%d materialized=%d unique_covered=%d retired_same=%d retired_flipped=%d reduced_dispatched=%d reduced_covered=%d trace_missing=%d capacity=%d\n",
 		sessionID, test, len(s.traces), len(s.known), s.uniqueCovered, s.stableRetired,
 		s.flippedRetired, s.reducedSent, s.reducedCovered, s.traceMissing, s.capacity)

@@ -197,7 +197,7 @@ func TestSummaryAndBuildBinding(t *testing.T) {
 		t.Fatalf("mapping: %+v %v", index, err)
 	}
 	legacy := filepath.Join(dir, "legacy.json")
-	m.Version = 2
+	m.Version = 3
 	if err := m.Save(legacy); err != nil {
 		t.Fatal(err)
 	}
