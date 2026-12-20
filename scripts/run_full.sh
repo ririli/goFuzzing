@@ -243,7 +243,7 @@ if $coverage_required; then
     policy_file="$out_dir/.entry-policy"
     policy="v2 $timeout_policy $ssa_mode"
     if [[ "$ssa_mode" != off ]]; then
-        policy+=" direct-memory-v2"
+        policy+=" direct-memory-v3"
         digest=$(sha256sum < "$ssa_file") || digest=missing
         policy+=" $digest"
         # Include binary identities before trusting even a PROJECT_COMPLETE marker.

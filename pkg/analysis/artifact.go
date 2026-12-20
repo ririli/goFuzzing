@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-const Version = 2
+const Version = 3
 
 // One manifest per fresh source copy. GIDs are supplied by the AST pass,
 // never reconstructed from the SSA traversal order.
@@ -91,12 +91,7 @@ func (m *Manifest) key(path string, offset int) string {
 	}
 	// WalkDir visits enclosing modules before their nested go.mod only
 	// when filenames happen to sort that way. Select the longest match.
-	var module string
-	for _, dir := range m.Modules {
-		if len(dir) > len(module) && strings.HasPrefix(abs, dir+string(filepath.Separator)) {
-			module = dir
-		}
-	}
+	module := m.moduleFor(abs)
 	if module == "" {
 		return ""
 	}

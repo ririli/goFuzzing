@@ -136,7 +136,7 @@ func TestSummaryAndBuildBinding(t *testing.T) {
 		{"pure(i)", "pure(i)", "independent"},
 		{"pure(X)", "send(", "independent"},
 		{"pure(X)", "f()", "unknown"},
-		{"pure(X)", "recursive()", "unknown"},
+		{"pure(X)", "recursive()", "independent"},
 		{"pure(X)", "spawnUnknown(", "independent"},
 		{"whole(", "viaField(", "direct"},
 		{"set(m)", "get(m)", "direct"},
@@ -197,7 +197,7 @@ func TestSummaryAndBuildBinding(t *testing.T) {
 		t.Fatalf("mapping: %+v %v", index, err)
 	}
 	legacy := filepath.Join(dir, "legacy.json")
-	m.Version = 1
+	m.Version = 2
 	if err := m.Save(legacy); err != nil {
 		t.Fatal(err)
 	}

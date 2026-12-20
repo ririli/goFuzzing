@@ -1,0 +1,153 @@
+package analysis
+
+import (
+	"fmt"
+	"go/token"
+	"go/types"
+
+	"golang.org/x/tools/go/ssa"
+)
+
+// Index the operation once, then bind its address separately for each call
+// context. Ordinary calls and defers propagate accesses, launches never do.
+type functionAccess struct {
+	reads, writes []ssa.Value
+	calls         []*ssa.CallCommon
+	unknown       Set
+}
+
+func (p *projectIndex) index(fn *ssa.Function) *functionAccess {
+	if f := p.functions[fn]; f != nil {
+		return f
+	}
+	f := &functionAccess{unknown: Set{}}
+	p.functions[fn] = f
+	for _, b := range fn.Blocks {
+		for _, ins := range b.Instrs {
+			switch x := ins.(type) {
+			case *ssa.Go:
+				p.launches = append(p.launches, x)
+			case ssa.CallInstruction:
+				f.calls = append(f.calls, x.Common())
+			case *ssa.Store:
+				// The compiler fills the fresh variadic array before the call
+				// can publish it. Do not conflate these stores across instances.
+				if addr, ok := x.Addr.(*ssa.IndexAddr); ok {
+					if arr, ok := addr.X.(*ssa.Alloc); ok && arr.Comment == "varargs" {
+						continue
+					}
+				}
+				f.writes = append(f.writes, x.Addr)
+			case *ssa.UnOp:
+				if x.Op == token.MUL {
+					f.reads = append(f.reads, x.X)
+				}
+			case *ssa.MapUpdate:
+				f.writes = append(f.writes, x.Map)
+			case *ssa.Lookup:
+				f.reads = append(f.reads, x.X)
+			case *ssa.Range:
+				if _, ok := x.X.Type().Underlying().(*types.Map); ok {
+					f.reads = append(f.reads, x.X)
+				}
+			case *ssa.Index:
+				if _, ok := x.X.Type().Underlying().(*types.Slice); ok {
+					f.reads = append(f.reads, x.X)
+				}
+			case *ssa.ChangeType:
+				// Reinterpreting *A as *B may give the same bytes different field names.
+				if reinterpretsPointer(x) {
+					f.unknown["pointer-reinterpretation"] = true
+				}
+			case *ssa.Convert:
+				if isUnsafe(x.Type()) || isUnsafe(x.X.Type()) {
+					f.unknown["unsafe-conversion"] = true
+				} else if _, ok := x.X.Type().Underlying().(*types.Slice); ok {
+					f.reads = append(f.reads, x.X)
+				}
+			case *ssa.Send, *ssa.Select, *ssa.BinOp, *ssa.Panic,
+				*ssa.Jump, *ssa.If, *ssa.Return, *ssa.Phi, *ssa.Extract, *ssa.RunDefers, *ssa.DebugRef,
+				*ssa.Alloc, *ssa.MakeClosure, *ssa.Field, *ssa.FieldAddr,
+				*ssa.IndexAddr, *ssa.Slice, *ssa.MakeSlice, *ssa.MakeChan, *ssa.MakeMap,
+				*ssa.MakeInterface, *ssa.ChangeInterface, *ssa.TypeAssert, *ssa.Next:
+				// No additional user-memory access beyond the operands.
+			default:
+				f.unknown[fmt.Sprintf("%T", ins)] = true
+			}
+		}
+	}
+	return f
+}
+
+const incompatibleLayout = "incompatible-layout:"
+
+func reinterpretsPointer(x *ssa.ChangeType) bool {
+	_, pointer := x.Type().Underlying().(*types.Pointer)
+	return pointer && !types.Identical(x.Type().Underlying(), x.X.Type().Underlying())
+}
+
+func isUnsafe(t types.Type) bool {
+	b, ok := t.Underlying().(*types.Basic)
+	return ok && b.Kind() == types.UnsafePointer
+}
+
+func (a *analyzer) body(s *Summary, fn *ssa.Function, env bindings) {
+	f := a.index(fn)
+	for reason := range f.unknown {
+		s.Unknown[reason] = true
+	}
+	for _, v := range f.reads {
+		a.access(s, v, env, false)
+	}
+	for _, v := range f.writes {
+		a.access(s, v, env, true)
+	}
+	for _, c := range f.calls {
+		a.remaining--
+		if a.remaining < 0 {
+			s.Unknown["budget"] = true
+			return
+		}
+		a.link(a.call(c, env), s)
+	}
+}
+
+// Resolve cycles among ordinary calls by propagating only growing summaries.
+// The site summaries are sinks; no edge leads from a child back to its parent.
+func (a *analyzer) link(from, to *Summary) {
+	if from != to {
+		a.callers[from] = append(a.callers[from], to)
+	}
+}
+
+func (a *analyzer) propagate() {
+	a.propagateSet(func(s *Summary) Set { return s.Reads })
+	a.propagateSet(func(s *Summary) Set { return s.Writes })
+	a.propagateSet(func(s *Summary) Set { return s.ReadFields })
+	a.propagateSet(func(s *Summary) Set { return s.WriteFields })
+	a.propagateSet(func(s *Summary) Set { return s.Unknown })
+}
+
+// Invert direct accesses into object -> function contexts. Each fact crosses
+// a caller edge at most once, even for mutually recursive functions.
+func (a *analyzer) propagateSet(selectSet func(*Summary) Set) {
+	users := make(map[string][]*Summary)
+	for fn := range a.callers {
+		for key := range selectSet(fn) {
+			users[key] = append(users[key], fn)
+		}
+	}
+	for key, queue := range users {
+		for i := 0; i < len(queue); i++ {
+			for _, caller := range a.callers[queue[i]] {
+				set := selectSet(caller)
+				if !set[key] {
+					set[key] = true
+					if len(a.callers[caller]) != 0 {
+						queue = append(queue, caller)
+					}
+				}
+			}
+		}
+	}
+}

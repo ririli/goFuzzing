@@ -48,8 +48,7 @@ func Analyze(root, path string) error {
 
 func (m *Manifest) analyzeModule(dir string) error {
 	start := time.Now()
-	cfg := &packages.Config{Dir: dir, Mode: packages.LoadSyntax, Tests: true, BuildFlags: []string{"-race", "-mod=readonly"}}
-	pkgs, err := packages.Load(cfg, "./...")
+	pkgs, err := m.projectPackages(dir)
 	if err != nil {
 		return err
 	}
@@ -65,25 +64,19 @@ func (m *Manifest) analyzeModule(dir string) error {
 	prog, roots := ssautil.Packages(good, ssa.InstantiateGenerics)
 	prog.Build()
 	built := time.Now()
-	a := analyzer{manifest: m, fset: prog.Fset, memo: make(map[contextKey]*Summary), active: make(map[*ssa.Function]bool)}
+	a := analyzer{
+		manifest: m, fset: prog.Fset, projectIndex: newProjectIndex(roots),
+		memo: make(map[contextKey]*Summary), callers: map[*Summary][]*Summary{},
+	}
 	// Include methods on private types as well as anonymous functions and init.
-	visited := map[*ssa.Function]bool{}
 	var visit func(*ssa.Function)
 	visit = func(fn *ssa.Function) {
-		if fn == nil || visited[fn] {
+		if fn == nil || a.functions[fn] != nil {
 			return
 		}
-		visited[fn] = true
+		a.index(fn)
 		for _, child := range fn.AnonFuncs {
 			visit(child)
-		}
-		for _, block := range fn.Blocks {
-			for _, ins := range block.Instrs {
-				if launch, ok := ins.(*ssa.Go); ok {
-					a.remaining = 10000
-					a.launch(launch)
-				}
-			}
 		}
 	}
 	for i, p := range roots {
@@ -102,6 +95,15 @@ func (m *Manifest) analyzeModule(dir string) error {
 			}
 		}
 	}
+	for i := 0; i < len(a.launches); i++ {
+		launch := a.launches[i]
+		if m.moduleFor(prog.Fset.PositionFor(launch.Pos(), false).Filename) != dir {
+			continue
+		}
+		a.remaining = 10000
+		a.launch(launch)
+	}
+	a.propagate()
 	fmt.Printf("[SSA_MODULE] dir=%q packages=%d load_ms=%d build_ms=%d summary_ms=%d\n", dir, len(good), loaded.Sub(start).Milliseconds(), built.Sub(loaded).Milliseconds(), time.Since(built).Milliseconds())
 	return nil
 }
@@ -113,10 +115,12 @@ type contextKey struct {
 	args string
 }
 type analyzer struct {
-	manifest  *Manifest
-	fset      *token.FileSet
-	memo      map[contextKey]*Summary
-	active    map[*ssa.Function]bool
+	manifest *Manifest
+	fset     *token.FileSet
+	memo     map[contextKey]*Summary
+	*projectIndex
+	callers   map[*Summary][]*Summary
+	depth     int
 	remaining int
 }
 
@@ -125,8 +129,8 @@ func (a *analyzer) position(pos token.Pos) string {
 	return a.manifest.key(p.Filename, p.Offset)
 }
 
-// Collapse fields, slice elements and map entries into their containing
-// object. A partial phi retains known alternatives AND an unknown marker.
+// Array indices and map entries share a location. A partial phi retains
+// known alternatives AND an unknown marker.
 func (a *analyzer) locations(v ssa.Value, env bindings, depth int) Set {
 	a.remaining--
 	if depth > 32 || a.remaining < 0 {
@@ -143,7 +147,9 @@ func (a *analyzer) locations(v ssa.Value, env bindings, depth int) Set {
 			}
 		}
 	case *ssa.Global:
-		return Set{"global:" + x.String(): true}
+		if key := a.globals[x]; key != "" {
+			return Set{key: true}
+		}
 	case *ssa.Alloc, *ssa.MakeSlice, *ssa.MakeMap, *ssa.MakeChan:
 		if key := a.position(v.Pos()); key != "" {
 			return Set{"alloc:" + key: true}
@@ -151,11 +157,43 @@ func (a *analyzer) locations(v ssa.Value, env bindings, depth int) Set {
 	case *ssa.IndexAddr:
 		return a.locations(x.X, env, depth+1)
 	case *ssa.FieldAddr:
-		return a.locations(x.X, env, depth+1)
+		bases := a.locations(x.X, env, depth+1)
+		ptr, ok := x.X.Type().Underlying().(*types.Pointer)
+		if !ok {
+			return bases
+		}
+		field := a.field(ptr.Elem(), x.Field)
+		if field == "" {
+			return bases
+		}
+		out := Set{}
+		for base := range bases {
+			if base == "" {
+				out[field] = true
+			} else {
+				out[base+fieldSep+field] = true
+			}
+		}
+		return out
 	case *ssa.Slice:
 		return a.locations(x.X, env, depth+1)
 	case *ssa.ChangeType:
+		if reinterpretsPointer(x) {
+			// The cast may be evaluated by the launching goroutine, before
+			// binding this argument. A type-based field fallback is invalid.
+			return Set{incompatibleLayout: true}
+		}
 		return a.locations(x.X, env, depth+1)
+	case *ssa.SliceToArrayPointer:
+		return a.locations(x.X, env, depth+1)
+	case *ssa.Call:
+		if b, ok := x.Call.Value.(*ssa.Builtin); ok && b.Name() == "append" {
+			loc := maps.Clone(a.locations(x.Call.Args[0], env, depth+1))
+			if key := a.position(x.Pos()); key != "" {
+				loc["alloc:"+key] = true
+			}
+			return loc
+		}
 	case *ssa.Phi:
 		out := Set{}
 		for _, edge := range x.Edges {
@@ -212,7 +250,7 @@ func (a *analyzer) launch(g *ssa.Go) {
 		if a.manifest.Sites[key] == nil {
 			a.manifest.Sites[key] = newSummary()
 		}
-		a.manifest.Sites[key].merge(t)
+		a.link(t, a.manifest.Sites[key])
 	}
 }
 
@@ -225,11 +263,34 @@ func uncertain(reason string) *Summary {
 // Only model operations whose user-memory effects are known. In particular,
 // sync.Map, Pool and WaitGroup.Go must not inherit a package-wide exemption.
 func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *Summary {
-	if fn.Pkg == nil || len(c.Args) == 0 {
+	if fn.Pkg == nil {
 		return uncertain("external:" + fn.String())
 	}
 	s := newSummary()
 	switch fn.Pkg.Pkg.Path() {
+	case "time":
+		switch fn.String() {
+		case "time.Now", "time.Sleep", "time.Since", "time.Until", "time.After":
+			return s
+		}
+	case "context":
+		if fn.String() == "context.Background" || fn.String() == "context.TODO" {
+			return s
+		}
+	case "strings":
+		// These functions accept only strings and scalar values, no callbacks.
+		switch fn.String() {
+		case "strings.HasPrefix", "strings.HasSuffix", "strings.TrimPrefix", "strings.TrimSuffix",
+			"strings.TrimSpace", "strings.Contains", "strings.Index", "strings.ToLower", "strings.ToUpper":
+			return s
+		}
+	case "fmt":
+		switch fn.String() {
+		case "fmt.Print", "fmt.Println", "fmt.Printf", "fmt.Sprint", "fmt.Sprintln", "fmt.Sprintf", "fmt.Errorf":
+			if len(c.Args) > 0 && basicFormatArgs(c.Args[len(c.Args)-1]) {
+				return s
+			}
+		}
 	case "sync":
 		switch fn.String() {
 		case "(*sync.Mutex).Lock", "(*sync.Mutex).Unlock", "(*sync.Mutex).TryLock",
@@ -243,16 +304,19 @@ func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *
 			}
 		}
 	case "sync/atomic":
+		if len(c.Args) == 0 {
+			return uncertain("external:" + fn.String())
+		}
 		name := fn.Name()
 		switch {
 		case strings.HasPrefix(name, "Load"):
-			a.access(s, c.Args[0], env, s.Reads)
+			a.access(s, c.Args[0], env, false)
 		case strings.HasPrefix(name, "Store"):
-			a.access(s, c.Args[0], env, s.Writes)
+			a.access(s, c.Args[0], env, true)
 		case strings.HasPrefix(name, "Add"), strings.HasPrefix(name, "Swap"),
 			strings.HasPrefix(name, "CompareAndSwap"), strings.HasPrefix(name, "And"), strings.HasPrefix(name, "Or"):
-			a.access(s, c.Args[0], env, s.Reads)
-			a.access(s, c.Args[0], env, s.Writes)
+			a.access(s, c.Args[0], env, false)
+			a.access(s, c.Args[0], env, true)
 		default:
 			return uncertain("external:" + fn.String())
 		}
@@ -271,21 +335,35 @@ func (a *analyzer) call(c *ssa.CallCommon, parent bindings) *Summary {
 			case "len":
 				s := newSummary()
 				if _, ok := c.Args[0].Type().Underlying().(*types.Map); ok {
-					a.access(s, c.Args[0], parent, s.Reads)
+					a.access(s, c.Args[0], parent, false)
+				}
+				return s
+			case "append", "copy":
+				s := newSummary()
+				for i, v := range c.Args {
+					if _, ok := v.Type().Underlying().(*types.Slice); !ok {
+						continue
+					}
+					if i == 0 {
+						a.access(s, v, parent, true)
+					}
+					if i != 0 || builtin.Name() == "append" {
+						a.access(s, v, parent, false)
+					}
 				}
 				return s
 			case "delete", "clear":
 				s := newSummary()
-				a.access(s, c.Args[0], parent, s.Writes)
+				a.access(s, c.Args[0], parent, true)
 				return s
 			}
 		}
 		return uncertain("dynamic-or-builtin:" + c.Value.Name())
 	}
-	if len(fn.Blocks) == 0 {
+	if len(fn.Blocks) == 0 || fn.Pkg == nil || !a.packages[fn.Pkg.Pkg] {
 		return a.external(fn, c, parent)
 	}
-	if a.active[fn] || len(a.active) >= 48 || a.remaining <= 0 {
+	if a.depth >= 48 || a.remaining <= 0 {
 		return uncertain("recursion-or-budget")
 	}
 	env := bindings{}
@@ -318,68 +396,86 @@ func (a *analyzer) call(c *ssa.CallCommon, parent bindings) *Summary {
 	if s := a.memo[k]; s != nil {
 		return s
 	}
-	a.active[fn] = true
-	s := a.body(fn, env)
-	delete(a.active, fn)
-	if a.remaining > 0 {
-		a.memo[k] = s
+	s := newSummary()
+	a.memo[k] = s
+	a.depth++
+	a.body(s, fn, env)
+	a.depth--
+	if a.remaining <= 0 {
+		delete(a.memo, k)
 	}
 	return s
 }
 
-func (a *analyzer) access(s *Summary, v ssa.Value, env bindings, dst Set) {
+func (a *analyzer) access(s *Summary, v ssa.Value, env bindings, write bool) {
+	dst, fields := s.Reads, s.ReadFields
+	if write {
+		dst, fields = s.Writes, s.WriteFields
+	}
 	for loc := range a.locations(v, env, 0) {
+		if strings.HasPrefix(loc, incompatibleLayout) {
+			s.Unknown["pointer-reinterpretation"] = true
+			continue
+		}
 		if loc == "" {
 			s.Unknown["unresolved:"+v.Name()] = true
-		} else {
-			dst[loc] = true
+			continue
 		}
+		dst[loc] = true
+		for _, part := range strings.Split(loc, fieldSep) {
+			if strings.HasPrefix(part, "field:") {
+				fields[part] = true
+			}
+		}
+	}
+	switch t := v.Type().Underlying().(type) {
+	case *types.Pointer:
+		a.whole(t.Elem(), fields)
+	case *types.Slice:
+		// Bulk operations such as copy can touch entire struct elements.
+		a.whole(t.Elem(), fields)
+	}
+	if a.remaining < 0 {
+		s.Unknown["budget"] = true
 	}
 }
 
-func (a *analyzer) body(fn *ssa.Function, env bindings) *Summary {
-	s := newSummary()
-	for _, b := range fn.Blocks {
-		for _, ins := range b.Instrs {
-			a.remaining--
-			if a.remaining < 0 {
-				s.Unknown["budget"] = true
-				return s
+// Only compiler-created variadic arrays containing predeclared basic values
+// can bypass formatting callbacks. User-defined String/Error methods and
+// arbitrary variadic slices remain opaque.
+func basicFormatArgs(v ssa.Value) bool {
+	if c, ok := v.(*ssa.Const); ok {
+		return c.IsNil()
+	}
+	sl, ok := v.(*ssa.Slice)
+	if !ok {
+		return false
+	}
+	arr, ok := sl.X.(*ssa.Alloc)
+	if !ok || arr.Comment != "varargs" {
+		return false
+	}
+	for _, ref := range *arr.Referrers() {
+		if ref == sl {
+			continue
+		}
+		addr, ok := ref.(*ssa.IndexAddr)
+		if !ok {
+			return false
+		}
+		for _, use := range *addr.Referrers() {
+			store, ok := use.(*ssa.Store)
+			if !ok || store.Addr != addr {
+				return false
 			}
-			switch x := ins.(type) {
-			case *ssa.Go:
-				// The module traversal analyzes each launch with its own budget.
-				// Argument evaluation is already represented in this body.
-			case ssa.CallInstruction:
-				s.merge(a.call(x.Common(), env))
-			case *ssa.Store:
-				a.access(s, x.Addr, env, s.Writes)
-			case *ssa.UnOp:
-				if x.Op == token.MUL {
-					a.access(s, x.X, env, s.Reads)
-				}
-			case *ssa.MapUpdate:
-				a.access(s, x.Map, env, s.Writes)
-			case *ssa.Lookup:
-				a.access(s, x.X, env, s.Reads)
-			case *ssa.Range:
-				if _, ok := x.X.Type().Underlying().(*types.Map); ok {
-					a.access(s, x.X, env, s.Reads)
-				}
-			case *ssa.Index:
-				if _, ok := x.X.Type().Underlying().(*types.Slice); ok {
-					a.access(s, x.X, env, s.Reads)
-				}
-			case *ssa.Send, *ssa.Select, *ssa.BinOp, *ssa.Panic,
-				*ssa.Jump, *ssa.If, *ssa.Return, *ssa.Phi, *ssa.Extract, *ssa.RunDefers, *ssa.DebugRef,
-				*ssa.Alloc, *ssa.MakeClosure, *ssa.Field, *ssa.FieldAddr, *ssa.ChangeType,
-				*ssa.IndexAddr, *ssa.Slice, *ssa.MakeSlice, *ssa.MakeChan, *ssa.MakeMap,
-				*ssa.MakeInterface, *ssa.ChangeInterface, *ssa.TypeAssert, *ssa.Next:
-				// No additional direct user-memory access beyond the operands.
-			default:
-				s.Unknown[fmt.Sprintf("%T", ins)] = true
+			box, ok := store.Val.(*ssa.MakeInterface)
+			if !ok {
+				return false
+			}
+			if _, ok := types.Unalias(box.X.Type()).(*types.Basic); !ok {
+				return false
 			}
 		}
 	}
-	return s
+	return true
 }
