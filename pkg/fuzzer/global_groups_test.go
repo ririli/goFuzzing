@@ -1,7 +1,6 @@
 package fuzzer
 
 import (
-	"path/filepath"
 	"testing"
 
 	"toolkit/internal/aftergo"
@@ -49,13 +48,13 @@ func TestGlobalGroupedInstances(t *testing.T) {
 		t.Fatal(input)
 	}
 	done := &RunContext{outcome: executionCompleted, Out: Output{started: true}, globalBatch: retry}
-	started := map[instancePair]bool{}
+
 	for _, a := range retry.assignments {
 		p := a.target.pair.entryTarget()
 		if prev[entryPairIDs(p)] == p {
 			t.Fatal("reused failed instance", p)
 		}
-		started[a.target.originalPair] = true
+
 		done.entryResults = append(done.entryResults, aftergo.EntryEvent{Target: p, Status: aftergo.Covered})
 	}
 	s.apply(done, true, 1, t.Name(), 2)
@@ -63,38 +62,8 @@ func TestGlobalGroupedInstances(t *testing.T) {
 	if again, _ := s.dispatch(1, t.Name()); again != nil {
 		t.Fatal("covered group reopened")
 	}
-	c := freezeGlobalCompletion(s, started, "test", 2)
-	if pairs, _ := c.dispatch(t.Context()); len(pairs) != 0 || c.mainSent != 3 || c.mainInstances != 6 || c.mainInstanceHits != 3 {
-		t.Fatalf("wrong coverage: %+v", c)
-	}
-}
-
-func TestGlobalGroupedLazyResume(t *testing.T) {
-	s := newGlobalSearch(t.Context())
-	s.observe(repeatedSites(t, 10, 5), nil, true)
-	s.observe(repeatedSites(t, 11, 5), nil, true)
-	c := freezeGlobalCompletion(s, nil, "test", 0)
-	first, ok := c.next(t.Context())
-	if !ok {
-		t.Fatal("missing first group")
-	}
-	c.record(RunContext{Out: Output{started: true}, completionPairs: []instancePair{first}})
-	path := filepath.Join(t.TempDir(), "checkpoint")
-	if err := c.save(path); err != nil {
-		t.Fatal(err)
-	}
-	restored, err := loadGlobalCompletion(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, _ := restored.dispatch(t.Context())
-	if len(got) != 2 || !restored.exhausted() {
-		t.Fatalf("expected two remaining groups: %+v", got)
-	}
-	for _, p := range got {
-		if entryPairIDs(p.entryTarget()) == entryPairIDs(first.entryTarget()) || !p.valid() {
-			t.Fatal(p)
-		}
+	if len(s.instances) != 6 || s.uniqueCovered != 3 {
+		t.Fatalf("instances=%d hits=%d", len(s.instances), s.uniqueCovered)
 	}
 }
 
@@ -106,11 +75,6 @@ func TestGlobalGroupedTimeoutAlternative(t *testing.T) {
 	a, b, h := root.Child(10, 1), root.Child(10, 2), root.Child(99, 4)
 	timeouts(&s.graph, a, h, 3)
 	timeouts(&s.graph, h, b, 3)
-	c := freezeGlobalCompletion(s, nil, "test", 0)
-	got, _ := c.dispatch(t.Context())
-	if len(got) != 1 || got[0] == globalEntry(a, b) || c.timeoutPruned != 0 {
-		t.Fatal("one hint pruned all instances", got)
-	}
 	_, input := s.dispatch(1, t.Name())
 	if input == nil || len(input.Entries) != 1 || input.Entries[0] == aftergo.NewEntryTarget(a, b) {
 		t.Fatal(input)

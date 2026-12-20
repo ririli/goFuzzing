@@ -26,7 +26,7 @@ Options:
   --test-group-bin PATH     Test binary path relative to --bin-dir
   --test-group REGEX        Group matching tests in that binary (requires --test-group-bin)
   --test-repeat N           Rounds per group process (default: 1; >1 uses natural replay)
-  --resume                  Skip completed binaries and resume pending first-dispatch coverage
+  --resume                  Skip completed binaries and restart unfinished binaries
   -h, --help                Show this help
 EOF
 }
@@ -234,11 +234,7 @@ entry_args=()
 if $no_entry_reduction; then
     entry_args=(--no-entry-reduction)
 fi
-coverage_required=false
 if [[ "$feature" != "mu" && "$feature" != "nosched" ]]; then
-    coverage_required=true
-fi
-if $coverage_required; then
     echo "SSA mode: $ssa_mode, Timeout policy: $timeout_policy"
     policy_file="$out_dir/.entry-policy"
     policy="v3 $timeout_policy $ssa_mode"
@@ -257,8 +253,7 @@ if $coverage_required; then
     fi
     printf '%s\n' "$policy" > "$policy_file"
 fi
-if $resume && [[ -f "$out_dir/PROJECT_COMPLETE" ]] &&
-    { ! $coverage_required || grep -qx 'first_dispatch_checked: true' "$out_dir/PROJECT_COMPLETE"; }; then
+if $resume && [[ -f "$out_dir/PROJECT_COMPLETE" ]]; then
     echo "Already complete: $out_dir/PROJECT_COMPLETE"
     echo "All ${#bins[@]} binaries were processed in a previous run; drop PROJECT_COMPLETE to force a re-run."
     exit 0
@@ -267,10 +262,6 @@ fi
 if ! $resume; then
     rm -rf -- "$done_dir"
     rm -f -- "$out_dir/allpanic.txt" "$out_dir/alldatarace.txt" "$out_dir/PROJECT_COMPLETE"
-elif $coverage_required; then
-    # A marker produced before first-dispatch completion only covers the
-    # ranked search. Retire it before resuming under the new criteria.
-    rm -f -- "$out_dir/PROJECT_COMPLETE"
 fi
 if $no_entry_reduction; then
     touch -- "$entry_reduction_marker"
@@ -295,21 +286,13 @@ project_start=$(date +%s)
 ok=0
 failed=0
 skipped=0
-resume_args=()
-if $resume; then
-    resume_args=(--resume)
-fi
 
 for bin in "${bins[@]}"; do
     relative=${bin#"$bin_dir"/}
     safe_name=${relative//\//__}
     out_file="$out_dir/${safe_name}.txt"
 
-    if $resume && [[ -f "$done_dir/$safe_name" ]] &&
-        { ! $coverage_required || {
-            grep -q ' rc=0$' "$done_dir/$safe_name" &&
-            grep -qx 'first_dispatch_checked: true' "$done_dir/$safe_name"
-        }; }; then
+    if $resume && [[ -f "$done_dir/$safe_name" ]] && grep -q ' rc=0$' "$done_dir/$safe_name"; then
         skipped=$((skipped + 1))
         echo "[$((ok + failed + skipped))/${#bins[@]}] SKIP (done) $relative"
         continue
@@ -323,7 +306,7 @@ for bin in "${bins[@]}"; do
     if [[ "$relative" == "$group_bin" ]]; then
         group_args=(--test-group "$group_pattern" --test-repeat "$group_repeat")
     fi
-    if ! $resume || ! $coverage_required; then
+    if ! $resume; then
         : >"$out_file"
     else
         printf '\n[RUN_FULL_RESUME] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" >>"$out_file"
@@ -342,7 +325,6 @@ for bin in "${bins[@]}"; do
         "${seed_args[@]}" \
         "${filter_args[@]}" \
         "${group_args[@]}" \
-        "${resume_args[@]}" \
         --outdir "$out_dir" >>"$out_file" 2>&1 || rc=$?
     if ((rc == 0)); then
         ok=$((ok + 1))
@@ -350,26 +332,23 @@ for bin in "${bins[@]}"; do
         failed=$((failed + 1))
         echo "  WARNING: exit code $rc"
     fi
-    if ((rc == 0)) || ! $coverage_required; then
-        date '+%Y-%m-%d %H:%M:%S rc='"$rc" >"$done_dir/$safe_name"
-        if $coverage_required; then
-            printf 'first_dispatch_checked: true\n' >>"$done_dir/$safe_name"
-        fi
+    if ((rc == 0)); then
+        date '+%Y-%m-%d %H:%M:%S rc=0' >"$done_dir/$safe_name"
     fi
 done
 
 elapsed=$(( $(date +%s) - project_start ))
 elapsed_text=$(printf '%d.%02d:%02d:%02d' "$((elapsed / 86400))" "$((elapsed / 3600 % 24))" "$((elapsed / 60 % 60))" "$((elapsed % 60))")
 race_file="$out_dir/alldatarace.txt"
-if ((failed == 0)) || ! $coverage_required; then
-    printf 'completed: %s\nbin_dir: %s\nout_dir: %s\ngranularity: %s\nbinaries: %s\nok: %s\nfailed: %s\nresumed_skipped: %s\nelapsed: %s\nfirst_dispatch_checked: %s\n' \
-        "$(date '+%Y-%m-%d %H:%M:%S')" "$bin_dir" "$out_dir" "$granularity" "${#bins[@]}" "$ok" "$failed" "$skipped" "$elapsed_text" "$coverage_required" >"$out_dir/PROJECT_COMPLETE"
+if ((failed == 0)); then
+    printf 'completed: %s\nbin_dir: %s\nout_dir: %s\ngranularity: %s\nbinaries: %s\nok: %s\nfailed: %s\nresumed_skipped: %s\nelapsed: %s\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$bin_dir" "$out_dir" "$granularity" "${#bins[@]}" "$ok" "$failed" "$skipped" "$elapsed_text" >"$out_dir/PROJECT_COMPLETE"
 fi
 
 echo
 echo "Done: $ok ok, $failed failed, $skipped resumed, ${#bins[@]} total"
 echo "Aggregated reports: $out_dir/allpanic.txt / $race_file"
-if ((failed == 0)) || ! $coverage_required; then
+if ((failed == 0)); then
     echo "Completion marker: $out_dir/PROJECT_COMPLETE"
 fi
 echo "Project total elapsed: $elapsed_text"

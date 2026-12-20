@@ -1,7 +1,6 @@
 package fuzzer
 
 import (
-	"path/filepath"
 	"testing"
 
 	"toolkit/internal/aftergo"
@@ -237,7 +236,7 @@ func TestSSACountsSiteGroupsOnce(t *testing.T) {
 	}
 }
 
-func TestEntryFiltersResume(t *testing.T) {
+func TestEntryFiltersDispatch(t *testing.T) {
 	p, _ := globalExample(t)
 	d, h, i, c := p["D"], p["H"], p["I"], p["C"]
 	idx := &analysis.Index{Digest: "manifest", Sites: map[uint64]*analysis.Summary{d.Site(): {Writes: analysis.Set{"x": true}}, i.Site(): {Reads: analysis.Set{"x": true}}, c.Site(): {}}}
@@ -253,27 +252,9 @@ func TestEntryFiltersResume(t *testing.T) {
 	if len(s.known) != 0 || s.filter.Counts["independent"] != 1 {
 		t.Fatal("overlap bypassed filter")
 	}
-	completion := freezeGlobalCompletion(s, nil, "test", 0)
-	path := filepath.Join(t.TempDir(), "coverage")
-	if err := completion.save(path); err != nil {
-		t.Fatal(err)
-	}
-	restored, err := loadGlobalCompletion(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if restored.attach(newGlobalSearch(t.Context())) == nil {
-		t.Fatal("wrong policy accepted")
-	}
-	if err := restored.attach(s); err != nil {
-		t.Fatal(err)
-	}
-	if len(restored.filter.SitePairs) != 1 {
-		t.Fatal("lost site group on resume")
-	}
-	got, _ := restored.dispatch(t.Context())
-	if len(got) != 1 || got[0] != globalEntry(d, h) || restored.timeoutPruned != 1 || restored.filter.Counts["independent"] != 1 || restored.filter.Counts["missing"] != 1 {
-		t.Fatalf("wrong resumed candidates: %v %+v", got, restored)
+	_, input := s.dispatch(1, t.Name())
+	if input == nil || len(input.Entries) != 1 || input.Entries[0] != aftergo.NewEntryTarget(d, h) || s.timeoutStats.pruned != 1 {
+		t.Fatalf("wrong filtered candidates: %+v", input)
 	}
 	s = newGlobalSearch(t.Context())
 	cfg.SSAMode = "record"
