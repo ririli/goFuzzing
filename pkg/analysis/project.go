@@ -83,6 +83,20 @@ type projectIndex struct {
 	captured    map[*ssa.FreeVar][]ssa.Value
 }
 
+// Instantiations and synthetic method wrappers may lack an SSA package.
+// Use the declaration's package so project code is not silently skipped.
+func (p *projectIndex) ownsFunction(fn *ssa.Function) bool {
+	for ; fn != nil; fn = fn.Parent() {
+		if fn.Pkg != nil {
+			return p.packages[fn.Pkg.Pkg]
+		}
+		if obj := fn.Object(); obj != nil {
+			return p.packages[obj.Pkg()]
+		}
+	}
+	return false
+}
+
 func newProjectIndex(roots []*ssa.Package) *projectIndex {
 	p := &projectIndex{
 		packages:  map[*types.Package]bool{},

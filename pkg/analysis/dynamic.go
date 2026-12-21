@@ -17,7 +17,7 @@ func (p *projectIndex) resolveCalls(prog *ssa.Program) {
 		funcs[fn] = true
 	}
 	for fn := range funcs {
-		if fn.Pkg != nil && p.packages[fn.Pkg.Pkg] {
+		if p.ownsFunction(fn) {
 			p.index(fn)
 		}
 	}
@@ -98,7 +98,7 @@ func (a *analyzer) covered(v ssa.Value, targets []*ssa.Function, depth int) bool
 		return len(cells) > 0
 	case *ssa.Call:
 		fn := x.Call.StaticCallee()
-		if fn == nil || fn.Pkg == nil || !a.packages[fn.Pkg.Pkg] {
+		if !a.ownsFunction(fn) {
 			return false
 		}
 		returns := a.index(fn).returns

@@ -93,6 +93,34 @@ func launch(flag bool, f func(), c chan int){
 }
 `
 
+// Each increment costs at least two address lookups. Under the old 10,000
+// step limit the call after the increments was never visited.
+func TestSiteBudgetReachesLateCall(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "sample.go")
+	code := "package sample\nvar x, y int\nfunc tail(){y++}\nfunc work(){\n" +
+		strings.Repeat("x++\n", 5100) + "tail()\n}\nfunc start(){go work(); go tail()}\n"
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module sample\n\ngo 1.25.0\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src, []byte(code), 0644); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "summary.json")
+	if err := Analyze(dir, file); err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := read(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := m.Sites[m.key(src, strings.Index(code, "go work()"))]
+	tail := m.Sites[m.key(src, strings.Index(code, "go tail()"))]
+	if Decision(work, tail) != "direct" || len(work.Unknown) != 0 {
+		t.Fatalf("late call lost or incomplete: work=%+v tail=%+v", work, tail)
+	}
+}
+
 func TestSummaryAndBuildBinding(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "sample_test.go")
@@ -149,7 +177,7 @@ func TestSummaryAndBuildBinding(t *testing.T) {
 		{"onlyX()", "mixed(", "direct"},
 		{"onlyY()", "mixed(", "unknown"},
 		{"lock()", "withDynamic(", "unknown"},
-		{"lock()", "usePool()", "unknown"},
+		{"lock()", "usePool()", "independent"},
 		{"lock()", "wait()", "independent"},
 		{"typedLoad()", "typedStore()", "direct"},
 		{"typedStore()", "load()", "independent"},
@@ -197,7 +225,7 @@ func TestSummaryAndBuildBinding(t *testing.T) {
 		t.Fatalf("mapping: %+v %v", index, err)
 	}
 	legacy := filepath.Join(dir, "legacy.json")
-	m.Version = 3
+	m.Version = Version - 1
 	if err := m.Save(legacy); err != nil {
 		t.Fatal(err)
 	}

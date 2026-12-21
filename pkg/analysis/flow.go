@@ -79,7 +79,7 @@ func (a *analyzer) fieldContents(f *ssa.FieldAddr, depth int) Set {
 // Keep every branch, including unresolvable results.
 func (a *analyzer) result(c *ssa.Call, n int, parent bindings, depth int) Set {
 	fn := c.Call.StaticCallee()
-	if fn == nil || fn.Pkg == nil || !a.packages[fn.Pkg.Pkg] || len(c.Call.Args) != len(fn.Params) || depth > 32 {
+	if !a.ownsFunction(fn) || len(c.Call.Args) != len(fn.Params) || depth > 32 {
 		return Set{"": true}
 	}
 	env := bindings{}

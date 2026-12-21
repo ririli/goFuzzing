@@ -131,7 +131,13 @@ func mutualB(n int){ if n>0{mutualA(n-1)};second.y++ }
 func add(x []byte){_ = append(x, 1)}
 func convert(x []byte){_ = string(x)}
 func clone(x,y []byte){copy(x,y)}
+func writeGeneric[T any](dst *T, v T){*dst=v}
+func withExternal(){ outside.Update(&first.x); second.y++ }
+func withUnknown(f func()){ outside.Update(&first.x); f() }
 func run(){
+ go writeGeneric(&first.x,1)
+ go withExternal()
+ go withUnknown(nil)
  go viaResult()
  go walk()
  go dates()
@@ -213,16 +219,16 @@ replace outside => ../outside
 		{"info()", "relay(&first)", "independent"},
 		{"info()", "func(){_=output", "direct"},
 		{"auditInfo()", "relay(&first)", "direct"},
-		{"configured()", "relay(&first)", "unknown"},
+		{"configured()", "relay(&first)", "independent"},
 		{"logAudit()", "relay(&first)", "direct"},
 		{"logAudit()", "relay(&second)", "independent"},
 		{"logText()", "relay(&first)", "independent"},
 		{"logText()", "func(){_=output", "direct"},
-		{"logChanged()", "relay(&first)", "unknown"},
-		{"l.Print(", "relay(&first)", "unknown"},
+		{"logChanged()", "relay(&first)", "independent"},
+		{"l.Print(", "relay(&first)", "independent"},
 		{"func(){fmt.Fprintf", "func(){_=output", "direct"},
-		{"func(){fmt.Fprint(", "relay(&first)", "unknown"},
-		{"func(){log.Print", "relay(&first)", "unknown"},
+		{"func(){fmt.Fprint(", "relay(&first)", "independent"},
+		{"func(){log.Print", "relay(&first)", "independent"},
 		{"func(){_ = strings.Join", "func(){names[", "direct"},
 		{"func(){_ = strings.Join", "pass(&one)", "independent"},
 		{"pass(&one)", "pass(&two)", "independent"},
@@ -242,7 +248,7 @@ replace outside => ../outside
 		{"func(){k.run()", "relay(&first)", "direct"},
 		{"func(){k.run()", "relay(&second)", "independent"},
 		{"f()", "func(){m.y++", "direct"},
-		{"f()", "relay(&first)", "unknown"},
+		{"f()", "relay(&first)", "independent"},
 		{"func(){s.data[", "func(){_ = s.data", "direct"},
 		{"func(){*s.ptr", "func(){_ = value", "direct"},
 		{"func(){s.buf", "func(){_ = bytes.Count", "direct"},
@@ -273,12 +279,16 @@ replace outside => ../outside
 		{"show()", "relay(&first)", "independent"},
 		{"show()", "show()", "independent"},
 		{"show()", "func(){m.y++", "direct"},
-		{"callback()", "relay(&first)", "unknown"},
+		{"callback()", "relay(&first)", "independent"},
 		{"mutualB(", "relay(&first)", "direct"},
 		{"mutualA(", "func(){second.y++", "direct"},
 		{"mutualB(", "relay(&second)", "independent"},
 		{"inner.Set()", "func(){_ = inner.Value", "direct"},
-		{"outside.Update(", "relay(&first)", "unknown"},
+		{"outside.Update(", "relay(&first)", "independent"},
+		{"writeGeneric(", "relay(&first)", "direct"},
+		{"withExternal()", "func(){second.y++", "direct"},
+		{"withExternal()", "relay(&first)", "independent"},
+		{"withUnknown(", "relay(&first)", "unknown"},
 		{"add(x)", "convert(x)", "direct"},
 		{"add(x)", "convert(y)", "independent"},
 		{"clone(", "convert(y)", "direct"},
@@ -292,7 +302,11 @@ replace outside => ../outside
 	if !site("func(){m.stop<-").Reads["field:sample.state.stop"] {
 		t.Error("captured receiver lost field identity")
 	}
-	if !site("outside.Update(").Unknown["external:outside.Update"] {
-		t.Error("followed dependency body")
+	for key, summary := range m.Sites {
+		for reason := range summary.Unknown {
+			if strings.HasPrefix(reason, "external:") {
+				t.Errorf("%s: unexpected external marker %s", key, reason)
+			}
+		}
 	}
 }

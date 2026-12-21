@@ -16,6 +16,8 @@ import (
 	"golang.org/x/tools/go/ssa/ssautil"
 )
 
+const siteBudget = 500_000
+
 func Analyze(root, path string) error {
 	start := time.Now()
 	abs, err := filepath.Abs(root)
@@ -42,7 +44,7 @@ func Analyze(root, path string) error {
 			return fmt.Errorf("analyze %s: %w", dir, err)
 		}
 	}
-	fmt.Printf("[SSA] version=%d config=%q modules=%d sites=%d elapsed_ms=%d\n", Version, m.Build, len(modules), len(m.Sites), time.Since(start).Milliseconds())
+	fmt.Printf("[SSA] version=%d config=%q modules=%d sites=%d site_budget=%d elapsed_ms=%d\n", Version, m.Build, len(modules), len(m.Sites), siteBudget, time.Since(start).Milliseconds())
 	return m.Save(path)
 }
 
@@ -103,7 +105,7 @@ func (m *Manifest) analyzeModule(dir string) error {
 		if m.moduleFor(prog.Fset.PositionFor(launch.Pos(), false).Filename) != dir {
 			continue
 		}
-		a.remaining = 10000
+		a.remaining = siteBudget
 		a.launch(launch)
 	}
 	a.propagate()
@@ -279,43 +281,14 @@ func uncertain(reason string) *Summary {
 	return s
 }
 
-// Only model operations whose user-memory effects are known. In particular,
-// sync.Map, Pool and WaitGroup.Go must not inherit a package-wide exemption.
+// Skip external bodies and unmodeled effects. Preserve known accesses to
+// caller-owned memory and callbacks into the project at the call boundary.
 func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *Summary {
-	if fn.Pkg == nil {
-		return uncertain("external:" + fn.String())
-	}
 	s := newSummary()
+	if fn.Pkg == nil {
+		return s
+	}
 	switch fn.Pkg.Pkg.Path() {
-	case "errors":
-		// Is/As/Unwrap can invoke methods supplied by the application.
-		if fn.String() == "errors.New" {
-			return s
-		}
-	case "strconv":
-		switch fn.Name() {
-		case "Atoi", "Itoa", "ParseBool", "ParseInt", "ParseUint", "ParseFloat",
-			"FormatBool", "FormatInt", "FormatUint", "FormatFloat", "Quote", "Unquote":
-			return s
-		}
-	case "net":
-		switch fn.String() {
-		case "net.JoinHostPort", "net.SplitHostPort", "net.ParseIP", "net.ParseCIDR":
-			return s
-		}
-	case "runtime":
-		switch fn.String() {
-		case "runtime.Gosched", "runtime.NumCPU", "runtime.NumGoroutine":
-			return s
-		}
-	case "time":
-		switch fn.String() {
-		case "time.Now", "time.Sleep", "time.Since", "time.Until", "time.After",
-			"(time.Time).Add", "(time.Time).AddDate", "(time.Time).Clock", "(time.Time).Date",
-			"(time.Time).Day", "(time.Time).Format", "(time.Time).Hour", "(time.Time).Location",
-			"(time.Time).UnixNano", "(time.Time).IsZero", "(time.Time).Local", "(time.Time).Sub":
-			return s
-		}
 	case "bytes":
 		switch fn.String() {
 		case "bytes.Count", "bytes.Equal", "bytes.Index", "bytes.Contains", "bytes.Compare", "bytes.HasPrefix", "bytes.HasSuffix",
@@ -333,11 +306,11 @@ func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *
 				for _, name := range []string{"Len", "Less", "Swap"} {
 					sel := methods.Lookup(nil, name)
 					if sel == nil {
-						return uncertain("external:" + fn.String())
+						return s
 					}
 					target := fn.Prog.MethodValue(sel)
 					if target == nil || len(target.Params) == 0 {
-						return uncertain("external:" + fn.String())
+						return s
 					}
 					call := &ssa.CallCommon{Value: target, Args: []ssa.Value{box.X}}
 					for _, param := range target.Params[1:] {
@@ -350,8 +323,6 @@ func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *
 		}
 	case "path/filepath":
 		switch fn.String() {
-		case "path/filepath.Dir", "path/filepath.Base", "path/filepath.Clean", "path/filepath.EvalSymlinks":
-			return s
 		case "path/filepath.Walk", "path/filepath.WalkDir":
 			// Walk runs the callback synchronously. Its external inputs have
 			// unknown origins; retain the project's actual closure bindings.
@@ -366,19 +337,7 @@ func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *
 				return a.call(callback, env)
 			}
 		}
-	case "testing":
-		switch fn.String() {
-		case "(*testing.common).Error", "(*testing.common).Errorf", "(*testing.common).Log", "(*testing.common).Logf":
-			if basicFormatArgs(c.Args[len(c.Args)-1]) {
-				return s
-			}
-		}
-	case "context":
-		if fn.String() == "context.Background" || fn.String() == "context.TODO" {
-			return s
-		}
 	case "strings":
-		// These functions accept only strings and scalar values, no callbacks.
 		switch fn.String() {
 		case "(*strings.Builder).String", "(*strings.Builder).Len", "(*strings.Builder).Cap":
 			a.access(s, c.Args[0], env, false)
@@ -390,23 +349,12 @@ func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *
 				a.access(s, c.Args[1], env, false)
 			}
 			return s
-		case "strings.HasPrefix", "strings.HasSuffix", "strings.TrimPrefix", "strings.TrimSuffix",
-			"strings.TrimSpace", "strings.Contains", "strings.Index", "strings.ToLower", "strings.ToUpper",
-			"strings.EqualFold", "strings.Count", "strings.IndexByte", "strings.LastIndex", "strings.Cut",
-			"strings.Split", "strings.SplitN", "strings.Trim", "strings.Replace", "strings.ReplaceAll":
-			return s
 		case "strings.Join":
 			a.access(s, c.Args[0], env, false)
 			return s
 		}
 	case "log/slog":
 		switch fn.String() {
-		case "log/slog.New":
-			return s
-		case "log/slog.NewTextHandler", "log/slog.NewJSONHandler":
-			if opts, ok := c.Args[1].(*ssa.Const); ok && opts.IsNil() {
-				return s
-			}
 		case "(*log/slog.Logger).Debug", "(*log/slog.Logger).Info", "(*log/slog.Logger).Warn", "(*log/slog.Logger).Error":
 			if writer := localSlogWriter(c.Args[0]); writer != nil && basicFormatArgs(c.Args[len(c.Args)-1]) {
 				return a.formattedWrite(writer, env)
@@ -414,9 +362,6 @@ func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *
 		}
 	case "log":
 		switch fn.String() {
-		case "log.New":
-			// Construction stores the writer but never calls it.
-			return s
 		case "(*log.Logger).Print", "(*log.Logger).Println", "(*log.Logger).Printf":
 			if writer := localLogWriter(c.Args[0]); writer != nil && basicFormatArgs(c.Args[len(c.Args)-1]) {
 				return a.formattedWrite(writer, env)
@@ -428,26 +373,14 @@ func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *
 			if basicFormatArgs(c.Args[len(c.Args)-1]) {
 				return a.formattedWrite(c.Args[0], env)
 			}
-		case "fmt.Print", "fmt.Println", "fmt.Printf", "fmt.Sprint", "fmt.Sprintln", "fmt.Sprintf", "fmt.Errorf":
-			if len(c.Args) > 0 && basicFormatArgs(c.Args[len(c.Args)-1]) {
-				return s
-			}
 		}
 	case "sync":
-		switch fn.String() {
-		case "(*sync.Mutex).Lock", "(*sync.Mutex).Unlock", "(*sync.Mutex).TryLock",
-			"(*sync.RWMutex).Lock", "(*sync.RWMutex).Unlock", "(*sync.RWMutex).TryLock",
-			"(*sync.RWMutex).RLock", "(*sync.RWMutex).RUnlock", "(*sync.RWMutex).TryRLock",
-			"(*sync.WaitGroup).Add", "(*sync.WaitGroup).Done", "(*sync.WaitGroup).Wait":
-			return s
-		case "(*sync.Once).Do":
-			if len(c.Args) == 2 {
-				return a.call(&ssa.CallCommon{Value: c.Args[1]}, env)
-			}
+		if fn.String() == "(*sync.Once).Do" && len(c.Args) == 2 {
+			return a.call(&ssa.CallCommon{Value: c.Args[1]}, env)
 		}
 	case "sync/atomic":
 		if len(c.Args) == 0 {
-			return uncertain("external:" + fn.String())
+			return s
 		}
 		name := fn.Name()
 		switch {
@@ -459,12 +392,9 @@ func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *
 			strings.HasPrefix(name, "CompareAndSwap"), strings.HasPrefix(name, "And"), strings.HasPrefix(name, "Or"):
 			a.access(s, c.Args[0], env, false)
 			a.access(s, c.Args[0], env, true)
-		default:
-			return uncertain("external:" + fn.String())
 		}
-		return s
 	}
-	return uncertain("external:" + fn.String())
+	return s
 }
 
 func (a *analyzer) call(c *ssa.CallCommon, parent bindings) *Summary {
@@ -502,8 +432,11 @@ func (a *analyzer) call(c *ssa.CallCommon, parent bindings) *Summary {
 		}
 		return a.dynamic(c, parent)
 	}
-	if len(fn.Blocks) == 0 || fn.Pkg == nil || !a.packages[fn.Pkg.Pkg] {
+	if !a.ownsFunction(fn) {
 		return a.external(fn, c, parent)
+	}
+	if len(fn.Blocks) == 0 {
+		return uncertain("missing-body:" + fn.String())
 	}
 	if a.depth >= 48 || a.remaining <= 0 {
 		return uncertain("recursion-or-budget")
@@ -589,9 +522,7 @@ func (a *analyzer) access(s *Summary, v ssa.Value, env bindings, write bool) {
 	}
 }
 
-// Only compiler-created variadic arrays containing predeclared basic values
-// can bypass formatting callbacks. User-defined String/Error methods and
-// arbitrary variadic slices remain opaque.
+// Recognize simple formatting calls for the known writer models.
 func basicFormatArgs(v ssa.Value) bool {
 	if c, ok := v.(*ssa.Const); ok {
 		return c.IsNil()
