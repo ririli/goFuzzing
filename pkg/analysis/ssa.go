@@ -380,6 +380,16 @@ func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *
 	case "strings":
 		// These functions accept only strings and scalar values, no callbacks.
 		switch fn.String() {
+		case "(*strings.Builder).String", "(*strings.Builder).Len", "(*strings.Builder).Cap":
+			a.access(s, c.Args[0], env, false)
+			return s
+		case "(*strings.Builder).WriteString", "(*strings.Builder).WriteByte", "(*strings.Builder).WriteRune",
+			"(*strings.Builder).Reset", "(*strings.Builder).Grow", "(*strings.Builder).Write":
+			a.access(s, c.Args[0], env, true)
+			if fn.Name() == "Write" {
+				a.access(s, c.Args[1], env, false)
+			}
+			return s
 		case "strings.HasPrefix", "strings.HasSuffix", "strings.TrimPrefix", "strings.TrimSuffix",
 			"strings.TrimSpace", "strings.Contains", "strings.Index", "strings.ToLower", "strings.ToUpper",
 			"strings.EqualFold", "strings.Count", "strings.IndexByte", "strings.LastIndex", "strings.Cut",
@@ -389,8 +399,35 @@ func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *
 			a.access(s, c.Args[0], env, false)
 			return s
 		}
+	case "log/slog":
+		switch fn.String() {
+		case "log/slog.New":
+			return s
+		case "log/slog.NewTextHandler", "log/slog.NewJSONHandler":
+			if opts, ok := c.Args[1].(*ssa.Const); ok && opts.IsNil() {
+				return s
+			}
+		case "(*log/slog.Logger).Debug", "(*log/slog.Logger).Info", "(*log/slog.Logger).Warn", "(*log/slog.Logger).Error":
+			if writer := localSlogWriter(c.Args[0]); writer != nil && basicFormatArgs(c.Args[len(c.Args)-1]) {
+				return a.formattedWrite(writer, env)
+			}
+		}
+	case "log":
+		switch fn.String() {
+		case "log.New":
+			// Construction stores the writer but never calls it.
+			return s
+		case "(*log.Logger).Print", "(*log.Logger).Println", "(*log.Logger).Printf":
+			if writer := localLogWriter(c.Args[0]); writer != nil && basicFormatArgs(c.Args[len(c.Args)-1]) {
+				return a.formattedWrite(writer, env)
+			}
+		}
 	case "fmt":
 		switch fn.String() {
+		case "fmt.Fprint", "fmt.Fprintln", "fmt.Fprintf":
+			if basicFormatArgs(c.Args[len(c.Args)-1]) {
+				return a.formattedWrite(c.Args[0], env)
+			}
 		case "fmt.Print", "fmt.Println", "fmt.Printf", "fmt.Sprint", "fmt.Sprintln", "fmt.Sprintf", "fmt.Errorf":
 			if len(c.Args) > 0 && basicFormatArgs(c.Args[len(c.Args)-1]) {
 				return s

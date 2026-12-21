@@ -8,8 +8,32 @@ import (
 )
 
 const indexedProgram = `package sample
+import "log"
+import "log/slog"
 import ("context"; "fmt"; "time"; "inner"; "outside"; "bytes"; "path/filepath"; "os"; "sort"; "sync"; "strings"; "strconv"; "errors")
 type worker struct{ n int }
+type auditWriter struct{}
+func (auditWriter) Write(p []byte)(int,error){ first.x++; return len(p),nil }
+var output strings.Builder
+func info(){ slog.New(slog.NewTextHandler(&output,nil)).Info("ok","n",1) }
+func auditInfo(){ slog.New(slog.NewJSONHandler(auditWriter{},nil)).Info("ok") }
+func configured(){ slog.New(slog.NewTextHandler(&output,&slog.HandlerOptions{})).Info("ok") }
+func logAudit(){ log.New(auditWriter{}, "", 0).Println("ok") }
+func logText(){ log.New(&output, "", 0).Printf("%d", 42) }
+func logChanged(){ l:=log.New(&output,"",0); l.SetOutput(auditWriter{}); l.Print("ok") }
+func outputs(l *log.Logger){
+ go info()
+ go auditInfo()
+ go configured()
+ go logAudit()
+ go logText()
+ go logChanged()
+ go l.Print("unknown")
+ go func(){fmt.Fprintf(&output,"%d",2)}()
+ go func(){fmt.Fprint(&output,custom(3))}()
+ go func(){_=output.String()}()
+ go func(){log.Print("global")}()
+}
 func (w *worker) run(){w.n++}
 var one,two worker
 func forward(o op){o.run()}
@@ -186,6 +210,19 @@ replace outside => ../outside
 		return s
 	}
 	for _, test := range []struct{ a, b, want string }{
+		{"info()", "relay(&first)", "independent"},
+		{"info()", "func(){_=output", "direct"},
+		{"auditInfo()", "relay(&first)", "direct"},
+		{"configured()", "relay(&first)", "unknown"},
+		{"logAudit()", "relay(&first)", "direct"},
+		{"logAudit()", "relay(&second)", "independent"},
+		{"logText()", "relay(&first)", "independent"},
+		{"logText()", "func(){_=output", "direct"},
+		{"logChanged()", "relay(&first)", "unknown"},
+		{"l.Print(", "relay(&first)", "unknown"},
+		{"func(){fmt.Fprintf", "func(){_=output", "direct"},
+		{"func(){fmt.Fprint(", "relay(&first)", "unknown"},
+		{"func(){log.Print", "relay(&first)", "unknown"},
 		{"func(){_ = strings.Join", "func(){names[", "direct"},
 		{"func(){_ = strings.Join", "pass(&one)", "independent"},
 		{"pass(&one)", "pass(&two)", "independent"},
