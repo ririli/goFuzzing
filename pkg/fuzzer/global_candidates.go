@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"fmt"
+	"math/big"
 	"slices"
 
 	"toolkit/internal/aftergo"
@@ -241,39 +242,37 @@ func (p instancePair) blocks(q instancePair) bool {
 
 type instanceBatchGraph struct {
 	pairs []instancePair
-	waits [64]uint64 // transitive dependencies of each pair
-}
-
-func (g *instanceBatchGraph) dependencies(pair instancePair) (blocked, dependencies uint64) {
-	for i, existing := range g.pairs {
-		bit := uint64(1) << i
-		if pair.blocks(existing) {
-			blocked |= bit
-		}
-		if existing.blocks(pair) {
-			dependencies |= bit | g.waits[i]
-		}
-	}
-	return blocked, dependencies
+	waits []*big.Int // variable-length bit sets of transitive dependencies
+	// Reuse scratch space while checking candidates for the same batch.
+	blocked, dependencies, intersection big.Int
 }
 
 func (g *instanceBatchGraph) accepts(pair instancePair) bool {
-	blocked, dependencies := g.dependencies(pair)
-	return dependencies&blocked == 0
+	g.blocked.SetInt64(0)
+	g.dependencies.SetInt64(0)
+	for i, existing := range g.pairs {
+		if pair.blocks(existing) {
+			g.blocked.SetBit(&g.blocked, i, 1)
+		}
+		if existing.blocks(pair) {
+			g.dependencies.SetBit(&g.dependencies, i, 1)
+			g.dependencies.Or(&g.dependencies, g.waits[i])
+		}
+	}
+	return g.intersection.And(&g.dependencies, &g.blocked).Sign() == 0
 }
 
 func (g *instanceBatchGraph) add(pair instancePair) bool {
-	blocked, dependencies := g.dependencies(pair)
-	if dependencies&blocked != 0 {
+	if !g.accepts(pair) {
 		return false
 	}
-	bit := uint64(1) << len(g.pairs)
-	for i := range g.pairs {
-		if (g.waits[i]|uint64(1)<<i)&blocked != 0 {
-			g.waits[i] |= dependencies | bit
+	for i, waits := range g.waits {
+		if g.blocked.Bit(i) != 0 || g.intersection.And(waits, &g.blocked).Sign() != 0 {
+			waits.Or(waits, &g.dependencies)
+			waits.SetBit(waits, len(g.pairs), 1)
 		}
 	}
-	g.waits[len(g.pairs)] = dependencies
+	g.waits = append(g.waits, new(big.Int).Set(&g.dependencies))
 	g.pairs = append(g.pairs, pair)
 	return true
 }
@@ -319,7 +318,7 @@ func (s *globalSearch) neighborWeight(pair instancePair) float64 {
 			break
 		}
 		old := source.pair
-		if (old.first.seq == 0) != (pair.first.seq == 0) {
+		if !source.stableDirection || (old.first.seq == 0) != (pair.first.seq == 0) {
 			continue
 		}
 		for _, target := range [2]instancePair{pair, {pair.second, pair.first}} {
@@ -338,7 +337,7 @@ func (s *globalSearch) neighborWeight(pair instancePair) float64 {
 				(missing == samePoint || missing == earlierPoint) {
 				continue
 			}
-			if source.stableDirection && waiting == samePoint && missing == laterPoint {
+			if waiting == samePoint && missing == laterPoint {
 				weight = 0.75
 			} else {
 				weight = min(weight, 0.90)

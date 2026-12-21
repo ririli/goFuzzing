@@ -109,6 +109,5 @@ func (s *globalSearch) selectInstance(t *globalCandidate) {
 	if pair, ok := cursor.pick(s.ctx, s.pool, entryPairIDs(t.pair.entryTarget()), t.pair, prune); ok {
 		t.cursor = cursor
 		t.pair = pair
-		t.waiter = 0
 	}
 }

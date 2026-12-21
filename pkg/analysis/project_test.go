@@ -8,7 +8,34 @@ import (
 )
 
 const indexedProgram = `package sample
-import ("context"; "fmt"; "time"; "inner"; "outside"; "bytes"; "path/filepath"; "os"; "sort")
+import ("context"; "fmt"; "time"; "inner"; "outside"; "bytes"; "path/filepath"; "os"; "sort"; "sync"; "strings"; "strconv"; "errors")
+type worker struct{ n int }
+func (w *worker) run(){w.n++}
+var one,two worker
+func forward(o op){o.run()}
+func pass(w *worker){forward(w)}
+func invoke(fn func()){fn()}
+func update(){one.n++}
+func lock(l sync.Locker){l.Lock();l.Unlock()}
+func dispatch(opaque op, f func(), flag bool){
+ names:=make([]string,2)
+ go func(){_ = strings.Join(names, ","); _ = errors.New(strconv.Itoa(1))}()
+ go func(){names[0]="new"}()
+ go pass(&one)
+ go pass(&two)
+ go forward(opaque)
+ go invoke(update)
+ go invoke(f)
+ go lock(new(sync.Mutex))
+ var l sync.Locker = new(sync.Mutex)
+ if flag {l=new(sync.RWMutex)}
+ go l.Lock()
+ p:=&one.n
+ go func(){*p=1}()
+ q:=&two.n
+ go func(){*q=2}()
+ go func(){q=&one.n}()
+}
 type sortable struct{}
 func (sortable) Len()int{return 2}
 func (sortable) Less(i,j int)bool{return i<j}
@@ -159,6 +186,18 @@ replace outside => ../outside
 		return s
 	}
 	for _, test := range []struct{ a, b, want string }{
+		{"func(){_ = strings.Join", "func(){names[", "direct"},
+		{"func(){_ = strings.Join", "pass(&one)", "independent"},
+		{"pass(&one)", "pass(&two)", "independent"},
+		{"pass(&one)", "invoke(update)", "direct"},
+		{"pass(&two)", "invoke(update)", "independent"},
+		{"invoke(f)", "pass(&two)", "unknown"},
+		{"forward(opaque)", "show()", "unknown"},
+		{"lock(new", "pass(&one)", "independent"},
+		{"l.Lock()", "pass(&two)", "independent"},
+		{"func(){*p=1", "pass(&one)", "direct"},
+		{"func(){*p=1", "pass(&two)", "independent"},
+		{"func(){*q=2", "pass(&one)", "unknown"},
 		{"i.run()", "relay(&first)", "direct"},
 		{"i.run()", "func(){second.y++", "direct"},
 		{"i.run()", "relay(&second)", "independent"},

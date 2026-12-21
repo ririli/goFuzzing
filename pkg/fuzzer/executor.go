@@ -76,6 +76,26 @@ func (e *Executor) Run(in Input) Output {
 	return e.RunContext(context.Background(), in)
 }
 
+// Keep large JSON batches out of the per-environment-string exec limit.
+// The parent owns the file even if the child cannot start or gets killed.
+const inlineBatchBytes = 24 << 10
+
+func writeBatchFile(data string) (string, error) {
+	f, err := os.CreateTemp("", "gopie-batch-*.json")
+	if err != nil {
+		return "", err
+	}
+	_, err = f.WriteString(data)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+
 // RunContext ties each child process to the lifetime of its fuzzing session.
 func (e *Executor) RunContext(parent context.Context, in Input) Output {
 	// 1. 从池中获取缓冲区（用于小数据场景）
@@ -151,13 +171,23 @@ func (e *Executor) RunContext(parent context.Context, in Input) Output {
 			spawnTrace = "1"
 		}
 	}
+	var batchFile string
+	if len(instancePairs) > inlineBatchBytes {
+		path, err := writeBatchFile(instancePairs)
+		if err != nil {
+			return Output{Err: fmt.Errorf("write scheduling batch: %w", err)}
+		}
+		defer os.Remove(path)
+		batchFile, instancePairs = path, ""
+	}
 	groupCheck := ""
 	if in.groupCheck {
 		groupCheck = "1"
 	}
 	command.Env = append(os.Environ(), strPair, strOpPair,
 		oporder.InputEnv+"="+opWaits,
-		aftergo.BatchEnv+"="+instancePairs, aftergo.InputEnv+"=", aftergo.EntryInputEnv+"=", aftergo.TraceEnv+"="+spawnTrace,
+		aftergo.BatchEnv+"="+instancePairs, aftergo.BatchFileEnv+"="+batchFile,
+		aftergo.InputEnv+"=", aftergo.EntryInputEnv+"=", aftergo.TraceEnv+"="+spawnTrace,
 		inference.EnvDisabled+"="+in.disabledRules.String(),
 		testgroup.EnvMembers+"="+in.groupMembers, testgroup.EnvCheck+"="+groupCheck, testgroup.EnvRepeat+"="+repeat)
 	if in.timeout != 0 {

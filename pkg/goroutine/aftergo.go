@@ -50,11 +50,19 @@ type Spawn struct {
 }
 
 func parseSpawnInput() {
-	raw := os.Getenv(aftergo.BatchEnv)
+	raw := []byte(os.Getenv(aftergo.BatchEnv))
 	trace := os.Getenv(aftergo.TraceEnv) == "1"
 	var batch aftergo.Batch
-	if raw != "" {
-		if err := json.Unmarshal([]byte(raw), &batch); err != nil {
+	if path := os.Getenv(aftergo.BatchFileEnv); len(raw) == 0 && path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "[GOPIE] cannot read scheduling batch:", err)
+			return
+		}
+		raw = data
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &batch); err != nil {
 			fmt.Fprintln(os.Stderr, "[GOPIE] invalid", aftergo.BatchEnv)
 			batch = aftergo.Batch{}
 		}

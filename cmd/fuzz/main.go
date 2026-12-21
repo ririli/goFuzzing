@@ -20,7 +20,7 @@ var opts struct {
 	SSAMode       string `long:"ssa-mode" choice:"off" choice:"record" choice:"prune" description:"Static entry filtering (goroutine full/lite default: prune)"`
 	SSAFile       string `long:"ssa-file" description:"Build-specific SSA manifest (full/lite default: .gopie-ssa.json beside the binary)"`
 
-	T           string  `long:"timeout" description:"Instrument single go source file"`
+	T           string  `long:"timeout" description:"Seconds for legacy modes and group checks/replay. Global G search uses adaptive 30-600s."`
 	RT          string  `long:"recovertimeout" description:"Output instrumented golang source file to the given file. Only allow when instrumenting single golang source file"`
 	FT          string  `long:"fuzztime" description:"per-test total fuzzing session time limit in seconds, 0 = unlimited"`
 	PATH        string  `long:"path" description:"path"`

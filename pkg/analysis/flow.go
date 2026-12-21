@@ -86,7 +86,7 @@ func (a *analyzer) result(c *ssa.Call, n int, parent bindings, depth int) Set {
 	bind := func(formal, actual ssa.Value) {
 		switch formal.Type().Underlying().(type) {
 		case *types.Pointer, *types.Map, *types.Slice, *types.Chan:
-			env[formal] = binding{a.locations(actual, parent, depth+1), a.contents(actual, parent, depth+1)}
+			env[formal] = binding{address: a.locations(actual, parent, depth+1), contents: a.contents(actual, parent, depth+1)}
 		}
 	}
 	for i, v := range c.Call.Args {

@@ -2,6 +2,8 @@ package fuzzer
 
 import (
 	"fmt"
+	"strings"
+
 	"toolkit/internal/aftergo"
 	"toolkit/pkg/analysis"
 )
@@ -68,6 +70,47 @@ func (f *entryFilter) reject(key aftergo.EntryTarget) {
 	f.Rejected[key] = true
 }
 
+// Count each cause once per unordered group, even when both endpoints
+// report it. Cache by site so large summaries are scanned only once.
+func (f *entryFilter) unknownCauses() (affected, sole map[string]int) {
+	affected, sole = map[string]int{}, map[string]int{}
+	cache := map[uint64]analysis.Set{}
+	causes := func(site uint64) analysis.Set {
+		if cached := cache[site]; cached != nil {
+			return cached
+		}
+		set := analysis.Set{}
+		for reason := range f.index.Sites[site].Unknown {
+			kind, _, _ := strings.Cut(reason, ":")
+			set[kind] = true
+		}
+		cache[site] = set
+		return set
+	}
+	for pair, reason := range f.SitePairs {
+		if reason != "unknown" {
+			continue
+		}
+		left, right := causes(pair[0]), causes(pair[1])
+		n, last := len(left), ""
+		for kind := range left {
+			affected[kind]++
+			last = kind
+		}
+		for kind := range right {
+			if !left[kind] {
+				affected[kind]++
+				last = kind
+				n++
+			}
+		}
+		if n == 1 {
+			sole[last]++
+		}
+	}
+	return affected, sole
+}
+
 func (f *entryFilter) log(id uint32, test, phase string) {
 	if f.Mode == "" || f.Mode == "off" {
 		return
@@ -93,6 +136,10 @@ func (f *entryFilter) log(id uint32, test, phase string) {
 		}
 	}
 	fmt.Printf("[GLOBAL_SSA_SITES] session=%d test=%q phase=%s same=%d cross=%d groups=%d kept_groups=%d same_reasons=%v cross_reasons=%v\n", id, test, phase, same, total-same, len(f.SitePairs), keptGroups, f.SameCounts, cross)
+	if f.Counts["unknown"] > 0 {
+		affected, sole := f.unknownCauses()
+		fmt.Printf("[GLOBAL_SSA_UNKNOWN] session=%d test=%q phase=%s affected=%v sole=%v\n", id, test, phase, affected, sole)
+	}
 }
 
 func (s *globalSearch) configure(cfg *Config) {

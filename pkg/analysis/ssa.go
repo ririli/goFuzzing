@@ -111,7 +111,11 @@ func (m *Manifest) analyzeModule(dir string) error {
 	return nil
 }
 
-type binding struct{ address, contents Set }
+type binding struct {
+	address, contents Set
+	// Only exact interface boxes and plain functions can specialize a call.
+	target ssa.Value
+}
 type bindings map[ssa.Value]binding
 type contextKey struct {
 	fn   *ssa.Function
@@ -248,6 +252,10 @@ func (a *analyzer) contents(v ssa.Value, env bindings, depth int) Set {
 				out[""] = true
 			}
 		case *ssa.UnOp:
+		case *ssa.MakeClosure:
+			if !onlyLoadsCapture(x, cell) {
+				out[""] = true
+			}
 		default:
 			out[""] = true
 		}
@@ -279,6 +287,27 @@ func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *
 	}
 	s := newSummary()
 	switch fn.Pkg.Pkg.Path() {
+	case "errors":
+		// Is/As/Unwrap can invoke methods supplied by the application.
+		if fn.String() == "errors.New" {
+			return s
+		}
+	case "strconv":
+		switch fn.Name() {
+		case "Atoi", "Itoa", "ParseBool", "ParseInt", "ParseUint", "ParseFloat",
+			"FormatBool", "FormatInt", "FormatUint", "FormatFloat", "Quote", "Unquote":
+			return s
+		}
+	case "net":
+		switch fn.String() {
+		case "net.JoinHostPort", "net.SplitHostPort", "net.ParseIP", "net.ParseCIDR":
+			return s
+		}
+	case "runtime":
+		switch fn.String() {
+		case "runtime.Gosched", "runtime.NumCPU", "runtime.NumGoroutine":
+			return s
+		}
 	case "time":
 		switch fn.String() {
 		case "time.Now", "time.Sleep", "time.Since", "time.Until", "time.After",
@@ -289,7 +318,8 @@ func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *
 		}
 	case "bytes":
 		switch fn.String() {
-		case "bytes.Count", "bytes.Equal", "bytes.Index", "bytes.Contains", "bytes.Compare", "bytes.HasPrefix", "bytes.HasSuffix":
+		case "bytes.Count", "bytes.Equal", "bytes.Index", "bytes.Contains", "bytes.Compare", "bytes.HasPrefix", "bytes.HasSuffix",
+			"bytes.Clone", "bytes.EqualFold", "bytes.TrimSpace", "bytes.ToLower", "bytes.ToUpper":
 			for _, arg := range c.Args {
 				a.access(s, arg, env, false)
 			}
@@ -351,7 +381,12 @@ func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *
 		// These functions accept only strings and scalar values, no callbacks.
 		switch fn.String() {
 		case "strings.HasPrefix", "strings.HasSuffix", "strings.TrimPrefix", "strings.TrimSuffix",
-			"strings.TrimSpace", "strings.Contains", "strings.Index", "strings.ToLower", "strings.ToUpper":
+			"strings.TrimSpace", "strings.Contains", "strings.Index", "strings.ToLower", "strings.ToUpper",
+			"strings.EqualFold", "strings.Count", "strings.IndexByte", "strings.LastIndex", "strings.Cut",
+			"strings.Split", "strings.SplitN", "strings.Trim", "strings.Replace", "strings.ReplaceAll":
+			return s
+		case "strings.Join":
+			a.access(s, c.Args[0], env, false)
 			return s
 		}
 	case "fmt":
@@ -443,8 +478,15 @@ func (a *analyzer) call(c *ssa.CallCommon, parent bindings) *Summary {
 		case *types.Pointer, *types.Map, *types.Slice, *types.Chan, *types.TypeParam:
 			loc := a.locations(actual, parent, 0)
 			contents := a.contents(actual, parent, 0)
-			env[formal] = binding{loc, contents}
+			env[formal] = binding{address: loc, contents: contents}
 			fmt.Fprintf(&key, "%q/%q;", slices.Sorted(maps.Keys(loc)), slices.Sorted(maps.Keys(contents)))
+		case *types.Interface, *types.Signature:
+			b := a.dispatchBinding(actual, parent)
+			if b.target != nil {
+				env[formal] = b
+			}
+			// The same box can be reached with different receiver locations.
+			fmt.Fprintf(&key, "%p:%q/%q;", b.target, slices.Sorted(maps.Keys(b.address)), slices.Sorted(maps.Keys(b.contents)))
 		}
 	}
 	if len(fn.Params) != len(c.Args) {

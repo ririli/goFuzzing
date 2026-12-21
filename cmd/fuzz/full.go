@@ -42,8 +42,12 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 		fmt.Printf("[TEST_GROUP] bin=%q entry=%s members=%s repeat=%d\n", path, groupEntry, groupMembers, repeat)
 	}
 	// fuzztime 不做 0→默认 归一化：0 表示"不限时"（与上方 timeout/rtimeout 的 0→默认 兜底语义相反，勿混淆）
-	fmt.Printf("[CONFIG] feature=%q test_filter=%q no_schedule=%t random_select=%t seed=%d max_execution=250 max_quit=64 max_pre_exec_round=30\n",
-		feature, testFilter, feature == "nosched", feature == "random", seed)
+	limits := "global_stop=exhaustion_or_deadline timeout=adaptive_30_600"
+	if feature == "mu" || feature == "nosched" {
+		limits = "max_execution=250 max_quit=64"
+	}
+	fmt.Printf("[CONFIG] feature=%q test_filter=%q no_schedule=%t random_select=%t seed=%d %s max_pre_exec_round=30\n",
+		feature, testFilter, feature == "nosched", feature == "random", seed, limits)
 	startTime := time.Now()
 	// 跨测试共享的 bug 集合：fuzzing 过程中收集 panic/data race 事件，
 	// 结束后聚合追加到 outDir 下的 allpanic.txt / alldatarace.txt
@@ -133,8 +137,10 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 				cfg.RecoverTimeOut = rtimeout
 				cfg.MaxFuzzTime = fuzztime
 				cfg.LogCh = logCh
-				cfg.MaxQuit = 64 // 连续无进展的执行次数上限
-				cfg.MaxExecution = 250
+				if feature == "mu" || feature == "nosched" || cfg.GroupRepeat > 1 {
+					cfg.MaxQuit = 64
+					cfg.MaxExecution = 250
+				}
 				cfg.LogLevel = llevel
 				cfg.DisabledInference = disabled
 				cfg.DisableEntryReduction = noEntryReduction

@@ -67,14 +67,42 @@ func TestGlobalGroupedInstances(t *testing.T) {
 	}
 }
 
+func TestGroupedTimeoutEvidenceIsPathSpecific(t *testing.T) {
+	for _, interruptOther := range []bool{false, true} {
+		s := newGlobalSearch(t.Context())
+		s.observe(repeatedSites(t, 3, 0), nil, true)
+		var first aftergo.EntryTarget
+		for round := 0; round < 15; round++ {
+			b, in := s.dispatch(1, t.Name())
+			if b == nil {
+				break
+			}
+			key := in.Entries[0]
+			if round == 0 {
+				first = key
+			}
+			run := &RunContext{globalBatch: b, outcome: executionCompleted,
+				entryResults: []aftergo.EntryEvent{{Target: key, Status: aftergo.Timeout, LeftInstance: 2}}}
+			if interruptOther && key != first {
+				run.outcome = executionTimedOut
+			}
+			s.apply(run, true, 1, t.Name(), b.id)
+		}
+		if len(s.retired) != 1 || len(s.pending) != 0 || s.retired[0].timeouts != 5 ||
+			s.retired[0].stableDirection != interruptOther || s.graph.Out[first.Left][first.Right] != interruptOther {
+			t.Fatalf("interruptOther=%t retired=%d graph=%+v", interruptOther, len(s.retired), s.graph)
+		}
+	}
+}
+
 func TestGlobalGroupedTimeoutAlternative(t *testing.T) {
 	s := newGlobalSearch(t.Context())
 	s.timeoutPolicy = "prune"
 	s.observe(repeatedSites(t, 3, 0), nil, true)
 	root := aftergo.RootPath(t.Name())
 	a, b, h := root.Child(10, 1), root.Child(10, 2), root.Child(99, 4)
-	timeouts(&s.graph, a, h, 3)
-	timeouts(&s.graph, h, b, 3)
+	timeouts(&s.graph, a, h, 5)
+	timeouts(&s.graph, h, b, 5)
 	_, input := s.dispatch(1, t.Name())
 	if input == nil || len(input.Entries) != 1 || input.Entries[0] == aftergo.NewEntryTarget(a, b) {
 		t.Fatal(input)

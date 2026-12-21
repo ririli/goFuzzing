@@ -84,14 +84,8 @@ func (a *analyzer) covered(v ssa.Value, targets []*ssa.Function, depth int) bool
 					found = true
 				case *ssa.UnOp:
 				case *ssa.MakeClosure:
-					for i, b := range r.Bindings {
-						if b == cell {
-							for _, use := range *r.Fn.(*ssa.Function).FreeVars[i].Referrers() {
-								if _, ok := use.(*ssa.UnOp); !ok {
-									return false
-								}
-							}
-						}
+					if !onlyLoadsCapture(r, cell) {
+						return false
 					}
 				default:
 					return false
@@ -118,7 +112,80 @@ func (a *analyzer) covered(v ssa.Value, targets []*ssa.Function, depth int) bool
 	return false
 }
 
+// Loading the pointer from a captured slot may mutate its pointee, but
+// cannot replace the slot. Stores and forwarding the slot remain opaque.
+func onlyLoadsCapture(c *ssa.MakeClosure, cell *ssa.Alloc) bool {
+	for i, v := range c.Bindings {
+		if v != cell {
+			continue
+		}
+		for _, use := range *c.Fn.(*ssa.Function).FreeVars[i].Referrers() {
+			if u, ok := use.(*ssa.UnOp); !ok || u.Op != token.MUL {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Keep exact dispatch across forwarding calls. A phi, load or opaque return
+// still needs the full VTA coverage check.
+func (a *analyzer) dispatchBinding(v ssa.Value, env bindings) binding {
+	for {
+		switch x := v.(type) {
+		case *ssa.ChangeInterface:
+			v = x.X
+		case *ssa.Function:
+			return binding{target: x}
+		case *ssa.MakeInterface:
+			b := binding{target: x}
+			switch x.X.Type().Underlying().(type) {
+			case *types.Pointer, *types.Map, *types.Slice, *types.Chan:
+				b.address = a.locations(x.X, env, 0)
+				b.contents = a.contents(x.X, env, 0)
+			}
+			return b
+		default:
+			return env[v]
+		}
+	}
+}
+
 func (a *analyzer) dynamic(c *ssa.CallCommon, parent bindings) *Summary {
+	if a.remaining <= 0 {
+		return uncertain("budget")
+	}
+	a.remaining--
+	if !c.IsInvoke() {
+		if fn, ok := parent[c.Value].target.(*ssa.Function); ok {
+			return a.call(&ssa.CallCommon{Value: fn, Args: c.Args}, parent)
+		}
+	} else {
+		receiver := c.Value
+		for {
+			change, ok := receiver.(*ssa.ChangeInterface)
+			if !ok {
+				break
+			}
+			receiver = change.X
+		}
+		box, direct := receiver.(*ssa.MakeInterface)
+		if direct {
+			receiver = box.X
+		} else {
+			box, _ = parent[receiver].target.(*ssa.MakeInterface)
+		}
+		if box != nil {
+			prog := box.Parent().Prog
+			method := prog.MethodSets.MethodSet(box.X.Type()).Lookup(c.Method.Pkg(), c.Method.Name())
+			if method != nil {
+				if fn := prog.MethodValue(method); fn != nil {
+					args := append([]ssa.Value{receiver}, c.Args...)
+					return a.call(&ssa.CallCommon{Value: fn, Args: args}, parent)
+				}
+			}
+		}
+	}
 	targets := a.targets[c]
 	s := newSummary()
 	if len(targets) == 0 || !a.covered(c.Value, targets, 0) {
@@ -130,10 +197,7 @@ func (a *analyzer) dynamic(c *ssa.CallCommon, parent bindings) *Summary {
 			s.Unknown["budget"] = true
 			break
 		}
-		if fn.Pkg == nil || !a.packages[fn.Pkg.Pkg] || len(fn.Blocks) == 0 {
-			s.Unknown["external:"+fn.String()] = true
-			continue
-		}
+		// Reuse the static external models with the receiver in argument 0.
 		args := c.Args
 		if c.IsInvoke() {
 			receiver := c.Value

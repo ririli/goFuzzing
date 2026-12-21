@@ -345,9 +345,6 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	defer func() {
 		fmt.Printf("[FUZZER] %s elapsed: %.3fs, etimes=%d\n", cfg.Fn, time.Since(startTime).Seconds(), atomic.LoadInt32(&m.etimes))
 	}()
-	if m.max == int32(0) {
-		m.max = int32(cfg.MaxExecution)
-	}
 	m.bugs = bug.NewSet()
 	debug := cfg.LogLevel == "debug"
 	info := debug || cfg.LogLevel == "info"
@@ -373,6 +370,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		}
 		gort.coverage = coverage
 		if cfg.UseMutate && !cfg.NoSchedule {
+			corpusOp.enableGlobalRetries()
 			global = newGlobalSearch(session)
 			global.configure(cfg)
 			global.coverage = coverage
@@ -409,6 +407,8 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		mainStarted = make(map[instancePair]bool)
 		jobs = make(chan RunContext, cfg.MaxWorker)
 		resultBuffer = cfg.MaxWorker
+	} else if m.max == 0 {
+		m.max = int32(cfg.MaxExecution)
 	}
 	ch := make(chan RunContext, resultBuffer)
 	var workers sync.WaitGroup
@@ -464,11 +464,18 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		}
 	}()
 	quit := cfg.MaxQuit
+	// Only the monitor owns the samples. Pre-executions are fully drained
+	// before the first directed job is submitted.
+	var samples []time.Duration
+	execTimeout := cfg.TimeOut
+	if global != nil {
+		execTimeout = maxGlobalTimeout
+	}
 	newRun := func() RunContext {
 		return RunContext{
 			preExec: atomic.LoadUint32(&cfg.Phase) == 0,
 			In: Input{
-				cmd: cfg.Bin, args: testArgs(cfg.Fn), timeout: cfg.TimeOut, recovertimeout: cfg.RecoverTimeOut,
+				cmd: cfg.Bin, args: testArgs(cfg.Fn), timeout: execTimeout, recovertimeout: cfg.RecoverTimeOut,
 				groupMembers: cfg.GroupMembers, groupRepeat: cfg.GroupRepeat, disabledRules: cfg.DisabledInference,
 			},
 		}
@@ -561,8 +568,9 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		go dowork()
 	}
 	var inProgress, preExecInProgress int
+	var sawReadyTrace bool
 	dispatch := func() {
-		if global == nil || mainStop != "" {
+		if global == nil {
 			return
 		}
 		preExec := gort.InPreExec()
@@ -571,7 +579,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		if !preExec && preExecInProgress > 0 {
 			return
 		}
-		for inProgress < cfg.MaxWorker && m.etimes+int32(inProgress) < m.max && !work.canceled() {
+		for inProgress < cfg.MaxWorker && !work.canceled() {
 			run := newRun()
 			run.In.spawnTrace = true
 			if preExec {
@@ -579,6 +587,11 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			} else {
 				run.globalBatch, run.In.pairInput = global.dispatch(wid, cfg.Fn)
 				run.In.tryOpPair = corpusOp.Get()
+				// No legal work right now. An in-flight result can still
+				// reveal another tree, release retries or generate OPs.
+				if run.globalBatch == nil && run.In.tryOpPair == nil {
+					return
+				}
 			}
 			select {
 			case jobs <- run:
@@ -591,7 +604,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	// The same deadline reaches result waits, corpus computations and child
 	// executions. No additional execution or binary-level time limit is added.
 	for {
-		if mainStop == "" && m.etimes >= m.max {
+		if global == nil && m.etimes >= m.max {
 			mainStop = "max_execution"
 			return monitorResult(m.bugs)
 		}
@@ -603,10 +616,20 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			stop()
 			return monitorResult(m.bugs)
 		}
-		if mainStop != "" && inProgress == 0 {
+		dispatch()
+		if global != nil && inProgress == 0 {
+			// With an empty batch, dispatch exhausts all lazy products
+			// before returning nil. Only policy-pruned pairs may remain.
+			if !work.canceled() {
+				mainStop = "exhausted"
+				if len(global.pending) > 0 {
+					mainStop = "only_pruned"
+				} else if !sawReadyTrace {
+					mainStop = "no_trace"
+				}
+			}
 			return monitorResult(m.bugs)
 		}
-		dispatch()
 		var ctx RunContext
 		select {
 		case ctx = <-ch:
@@ -621,6 +644,9 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			}
 			if ctx.preExec {
 				preExecInProgress--
+				if ctx.outcome == executionCompleted && ctx.Out.Time > 0 {
+					samples = append(samples, ctx.Out.Time)
+				}
 			}
 		}
 		executionID := uint64(atomic.AddInt32(&m.etimes, 1))
@@ -676,6 +702,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 			}
 			var tree instanceTree
 			validTrace := global != nil && traceReady(ctx.Out.Trace)
+			sawReadyTrace = sawReadyTrace || validTrace
 			if validTrace || entry != nil && ctx.In.spawnTrace && (gort.InPreExec() || cfg.UseMutate) {
 				tree = readInstanceTree(session, ctx.Out.Trace)
 				if global != nil {
@@ -706,6 +733,8 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 				gort.TryEndPreExec(cfg.MaxPreExecRound)
 			}
 			if global != nil && ctx.preExec && preExecInProgress == 0 && !gort.InPreExec() {
+				execTimeout = globalExecutionTimeout(samples)
+				fmt.Printf("[GLOBAL_TIMEOUT] session=%d test=%q samples=%d timeout_s=%d\n", wid, cfg.Fn, len(samples), execTimeout)
 				fmt.Printf("[GLOBAL_PRESTAGE] witnesses=%d overlap_evidence=%d session=%d test=%q\n",
 					len(global.traces), len(global.overlapEvidence), wid, cfg.Fn)
 				gort.OnPreExecEnd(corpusOp)
@@ -743,23 +772,24 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 		}
 		activeMain = nil
 
-		if madeProgress {
-			quit = cfg.MaxQuit
-		} else {
-			quit--
-		}
 		if shouldStopAfterRun(cfg.SingleCrash, analysis) {
 			mainStop = "single_crash"
 			stop()
 			return monitorResult(m.bugs)
 		}
-		if quit <= 0 {
-			if global != nil {
-				if mainStop == "" {
-					mainStop = "max_quit"
-				}
-				continue
+		if global != nil {
+			if ctx.outcome == executionStartError {
+				mainStop = "start_error"
+				return monitorResult(m.bugs)
 			}
+			continue
+		}
+		if madeProgress {
+			quit = cfg.MaxQuit
+		} else {
+			quit--
+		}
+		if quit <= 0 {
 			if info {
 				sendMonitorLogContext(session, cfg.LogCh, fmt.Sprintf("%s\t[WORKER %v] Fuzzing seems useless, QUIT", time.Now().String(), wid))
 			}

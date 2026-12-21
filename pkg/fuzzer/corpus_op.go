@@ -27,6 +27,7 @@ type CorpusOp struct {
 	TryPairs        map[string]*feedback.OpPair // 本轮 fuzzing 输入
 
 	pairTimeouts map[oporder.Pair]int
+	unmatched    map[oporder.Pair]int
 	attempts     map[oporder.Pair]uint64
 	inFlight     map[oporder.Pair]*feedback.InputOpPair
 	terminal     map[oporder.Pair]string
@@ -60,6 +61,11 @@ func NewCorpusOp(phase *uint32) *CorpusOp {
 		generated:       false,
 		phase:           phase,
 	}
+}
+
+// Only global search drains the entire OP queue without an execution cap.
+func (co *CorpusOp) enableGlobalRetries() {
+	co.unmatched = make(map[oporder.Pair]int)
 }
 
 // Add 批量添加 OpInfo，按 OpId 自动去重，并建立 Gid 索引

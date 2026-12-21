@@ -1,10 +1,13 @@
 package fuzzer
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"toolkit/internal/aftergo"
 )
@@ -18,7 +21,7 @@ func TestBudgetFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.WriteString("x"); err != nil {
+	if _, err = fmt.Fprintln(f, os.Getenv("TIMEOUT"), os.Getenv(aftergo.BatchEnv)); err != nil {
 		t.Fatal(err)
 	}
 	if err = f.Close(); err != nil {
@@ -38,33 +41,81 @@ func TestBudgetFixture(t *testing.T) {
 	fmt.Fprintln(os.Stderr, aftergo.TraceReadyLine)
 }
 
-// Count real child launches, including any work outside the monitor counter.
-func TestGlobalStopsWithUntriedTargets(t *testing.T) {
+// A synthetic trace without any rendezvous events must exhaust each target
+// in exactly three attempts, without launching empty batches while draining.
+func TestGlobalStopsAfterUnmatchedTargets(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("GORACE", os.Getenv("GORACE")+" atexit_sleep_ms=0")
 	for _, tc := range []struct {
-		name      string
-		max, quit int
-	}{{"max_execution", 2, 64}, {"max_quit", 250, 1}} {
+		name    string
+		workers int
+	}{{"serial", 1}, {"concurrent", 4}} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "runs")
 			t.Setenv("GOPIE_BUDGET_FIXTURE", path)
 			cfg := DefaultConfig()
 			cfg.Bin, cfg.Fn = exe, "TestBudgetFixture"
-			cfg.MaxWorker, cfg.MaxPreExecRound = 1, 1
-			cfg.MaxExecution, cfg.MaxQuit, cfg.MaxFuzzTime = tc.max, tc.quit, 10
+			cfg.MaxWorker, cfg.MaxPreExecRound = tc.workers, 1
+			cfg.MaxExecution, cfg.MaxQuit, cfg.MaxFuzzTime = 1, 1, 10
 			m := &Monitor{}
 			m.Start(cfg, nil)
 			runs, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(runs) != 2 || m.etimes != 2 {
-				t.Fatalf("want one pre-execution and one batch, got %d launches and %d counted", len(runs), m.etimes)
+			lines := strings.Split(strings.TrimSuffix(string(runs), "\n"), "\n")
+			if len(lines) != int(m.etimes) || len(lines) <= tc.workers {
+				t.Fatalf("launches=%d counted=%d", len(lines), m.etimes)
+			}
+			attempts := map[string]int{}
+			for i, line := range lines {
+				limit, data, _ := strings.Cut(line, " ")
+				if i < tc.workers {
+					if limit != "600" || data != "" {
+						t.Fatal(line)
+					}
+					continue
+				}
+				var b aftergo.Batch
+				if limit != "30" || json.Unmarshal([]byte(data), &b) != nil || b.Empty() {
+					t.Fatalf("unexpected directed run: %s", line)
+				}
+				for _, p := range b.Entries {
+					attempts[p.String()]++
+				}
+				for _, p := range b.Spawns {
+					attempts[p.String()]++
+				}
+			}
+			// Three sibling pairs, and three hooks targeting earlier branches.
+			if len(attempts) != 6 {
+				t.Fatalf("incomplete search: %v", attempts)
+			}
+			for key, count := range attempts {
+				if count != 3 {
+					t.Fatalf("%s: %d attempts", key, count)
+				}
 			}
 		})
+	}
+}
+
+func TestGlobalExecutionTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		samples []time.Duration
+		want    int
+	}{
+		{nil, 600},
+		{[]time.Duration{time.Second}, 30},
+		{[]time.Duration{30 * time.Second, 10 * time.Second}, 60},
+		{[]time.Duration{time.Second, 41 * time.Second, 2 * time.Second}, 62},
+		{[]time.Duration{400 * time.Second}, 600},
+	} {
+		if got := globalExecutionTimeout(tc.samples); got != tc.want {
+			t.Fatalf("%v: got %d, want %d", tc.samples, got, tc.want)
+		}
 	}
 }

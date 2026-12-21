@@ -12,7 +12,7 @@ Options:
   --bin-dir DIR             Directory containing Linux test binaries
   --out-dir DIR             Directory for logs and aggregated reports
   --granularity MODE        goroutine only
-  --timeout SECONDS         Per-execution timeout (default: 60)
+  --timeout SECONDS         Legacy modes and group checks/replay (default: 60). Global search uses adaptive 30-600s
   --fuzz-time SECONDS       Per-test fuzzing session limit (default: 0, unlimited)
   --recover-timeout SECONDS Recovery timeout (default: 200)
   --feature MODE            full, nosched, random, or mu (default: full)
@@ -237,7 +237,7 @@ fi
 if [[ "$feature" != "mu" && "$feature" != "nosched" ]]; then
     echo "SSA mode: $ssa_mode, Timeout policy: $timeout_policy"
     policy_file="$out_dir/.entry-policy"
-    policy="v3 $timeout_policy $ssa_mode"
+    policy="v5 $timeout_policy $ssa_mode"
     if [[ "$ssa_mode" != off ]]; then
         policy+=" direct-memory-v4"
         digest=$(sha256sum < "$ssa_file") || digest=missing
@@ -277,7 +277,7 @@ mkdir -p -- "$done_dir"
 
 echo "BinDir: $bin_dir"
 echo "OutDir: $out_dir"
-echo "Granularity: $granularity, Timeout: ${timeout_seconds}s, FuzzTime: ${fuzz_time_seconds}s, RecoverTimeout: ${recover_timeout_seconds}s, Feature: ${feature:-full}, Filter: ${test_filter:-all}"
+echo "Granularity: $granularity, Legacy/group-check/replay timeout: ${timeout_seconds}s, FuzzTime: ${fuzz_time_seconds}s, RecoverTimeout: ${recover_timeout_seconds}s, Feature: ${feature:-full}, Filter: ${test_filter:-all}"
 echo "Resume: $resume"
 echo "Found ${#bins[@]} binaries"
 echo

@@ -67,6 +67,32 @@ func TestOpReservationsIsolateWorkerFeedback(t *testing.T) {
 	}
 }
 
+func TestGlobalOpUnmatchedExhaustion(t *testing.T) {
+	phase := uint32(1)
+	co := NewCorpusOp(&phase)
+	co.enableGlobalRetries()
+	co.generated = true
+	addOpFixture(co, 11, 12)
+	site := oporder.Pair{Pre: 11, Next: 12}
+	for round := 1; round <= 7; round++ {
+		in := co.Get()
+		if in == nil {
+			t.Fatalf("stopped before round %d", round)
+		}
+		run := opResultRun(in)
+		if round == 3 || round == 5 {
+			run = opResultRun(in, oporder.Result{Target: in.Targets[0], Status: oporder.Timeout})
+			if round == 5 {
+				run.outcome = executionTimedOut
+			}
+		}
+		co.applyRun(&run, 1, t.Name())
+	}
+	if co.Get() != nil || co.terminal[site] != aftergo.Unmatched || len(co.InfeasiblePairs) != 0 {
+		t.Fatalf("unexpected terminal state: %v", co.terminal)
+	}
+}
+
 func TestOpBatchRejectsSharedSuccessorsAndCycles(t *testing.T) {
 	phase := uint32(1)
 	corpus := NewCorpusOp(&phase)

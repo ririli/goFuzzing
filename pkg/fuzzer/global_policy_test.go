@@ -29,19 +29,19 @@ func TestTimeoutEvidence(t *testing.T) {
 			t.Fatalf("via %q, want %q", got.via, via)
 		}
 	}
-	timeouts(&g, d, h, 2)
-	timeouts(&g, h, i, 3)
+	timeouts(&g, d, h, 4)
+	timeouts(&g, h, i, 5)
 	check("")
 	timeouts(&g, d, h, 1)
 	check(h)
 	if g.hint(globalAfter(p["Test"], p["A"], i)).side != 0 {
 		t.Fatal("AfterGo was inferred")
 	}
-	timeouts(&g, i, k, 3)
+	timeouts(&g, i, k, 5)
 	if g.hint(globalEntry(d, k)).side != 0 {
 		t.Fatal("three-hop inference")
 	}
-	timeouts(&g, k, d, 3)
+	timeouts(&g, k, d, 5)
 	check("")
 	g.observe(aftergo.NewEntryTarget(i, k), globalFeedback{status: aftergo.Covered})
 	check(h)
@@ -50,17 +50,17 @@ func TestTimeoutEvidence(t *testing.T) {
 	g = timeoutGraph{}
 	timeouts(&g, d, h, 1)
 	timeouts(&g, h, d, 1)
-	timeouts(&g, d, h, 3)
-	timeouts(&g, h, i, 3)
+	timeouts(&g, d, h, 5)
+	timeouts(&g, h, i, 5)
 	check("")
 	g = timeoutGraph{}
-	timeouts(&g, d, h, 3)
-	timeouts(&g, h.Parent().Child(h.Site(), 99), i, 3)
+	timeouts(&g, d, h, 5)
+	timeouts(&g, h.Parent().Child(h.Site(), 99), i, 5)
 	check("")
-	timeouts(&g, h, i, 3)
+	timeouts(&g, h, i, 5)
 	check(h)
-	timeouts(&g, d, k, 3)
-	timeouts(&g, k, i, 3)
+	timeouts(&g, d, k, 5)
+	timeouts(&g, k, i, 5)
 	g.observe(aftergo.NewEntryTarget(d, h), globalFeedback{status: aftergo.Covered})
 	check(k)
 	timeouts(&g, i, k, 1)
@@ -80,8 +80,8 @@ func TestEntryPolicyRanking(t *testing.T) {
 	target := globalEntry(d, i)
 	setup := func() *globalSearch {
 		s := newGlobalSearch(t.Context())
-		timeouts(&s.graph, d, h, 3)
-		timeouts(&s.graph, h, i, 3)
+		timeouts(&s.graph, d, h, 5)
+		timeouts(&s.graph, h, i, 5)
 		s.products[structuralEntries] = []instanceProduct{{left: []instancePoint{target.first}, right: []instancePoint{target.second, {path: p["C"]}}}}
 		return s
 	}
@@ -104,14 +104,14 @@ func TestEntryPolicyRanking(t *testing.T) {
 		t.Fatal("counterexample invalidated source edges")
 	}
 	s = setup()
-	s.slots = 3
+	s.capacity = 4
 	b, _ = s.dispatch(1, t.Name())
 	if a := b.assignments[0]; a.target.pair != target || a.score != 1 || !a.firstTry {
 		t.Fatal("exploration score changed")
 	}
 	s = setup()
 	s.timeoutPolicy = "prune"
-	s.slots = 3
+	s.capacity = 4
 	b, _ = s.dispatch(1, t.Name())
 	if b.assignments[0].target.pair == target {
 		t.Fatal("exploration bypassed prune")
@@ -145,26 +145,26 @@ func TestAppliedTimeoutChain(t *testing.T) {
 	p, _ := globalExample(t)
 	d, h, i := p["D"], p["H"], p["I"]
 	s := newGlobalSearch(t.Context())
-	// Feed six batches through apply, reversing the serialized selector.
+	// Feed ten batches through apply, reversing the serialized selector.
 	for _, edge := range [][2]aftergo.Path{{d, h}, {h, i}} {
 		pair := globalEntry(edge[0], edge[1])
 		c := &globalCandidate{pair: pair, lane: structuralEntries}
 		s.pending[c] = true
 		s.untried[c.lane]++
-		for n := range 3 {
+		for n := range 5 {
 			b, _ := s.dispatch(1, t.Name())
 			event := aftergo.EntryEvent{Target: aftergo.EntryTarget{Left: edge[1], Right: edge[0]}, Status: aftergo.Timeout, RightInstance: 4}
 			run := &RunContext{outcome: executionCompleted, globalBatch: b, entryResults: []aftergo.EntryEvent{event, event}}
 			s.apply(run, false, 1, t.Name(), b.id)
 			s.apply(run, false, 1, t.Name(), b.id)
-			if s.graph.Out[edge[0]][edge[1]] != (n == 2) {
+			if s.graph.Out[edge[0]][edge[1]] != (n == 4) {
 				t.Fatal("evidence lost or counted twice")
 			}
 		}
 		delete(s.pending, c)
 	}
 	c := &globalCandidate{pair: globalEntry(d, i)}
-	if got := s.rank(c); got.score != 0.85 || got.hint.via != h {
+	if got := s.rank(c); got.original != 0.90 || got.score != 0.85 || got.hint.via != h {
 		t.Fatalf("missing inference: %+v", got)
 	}
 	// One retired neighbor that waits on D and misses B, parent of I.
@@ -174,8 +174,8 @@ func TestAppliedTimeoutChain(t *testing.T) {
 		neighbor.waiter = secondSide
 	}
 	s.retired = []*globalCandidate{neighbor}
-	if got := s.rank(c); got.original != 0.90 || got.score != 0.85 {
-		t.Fatalf("weak neighbor: %+v", got)
+	if got := s.rank(c); got.original != 1 || got.score != 0.85 {
+		t.Fatalf("mixed direction affected neighbor: %+v", got)
 	}
 	neighbor.stableDirection = true
 	if got := s.rank(c); got.score != 0.75 {
@@ -243,8 +243,8 @@ func TestEntryFiltersDispatch(t *testing.T) {
 	cfg := &Config{SSAMode: "prune", SSAIndex: idx, TimeoutPolicy: "prune"}
 	s := newGlobalSearch(t.Context())
 	s.configure(cfg)
-	timeouts(&s.graph, d, h, 3)
-	timeouts(&s.graph, h, i, 3)
+	timeouts(&s.graph, d, h, 5)
+	timeouts(&s.graph, h, i, 5)
 	product := instanceProduct{left: []instancePoint{{path: d}}, right: []instancePoint{{path: c}, {path: i}, {path: h}}}
 	s.products[overlapEntries] = []instanceProduct{{left: product.left, right: product.right[:1]}}
 	s.products[structuralEntries] = []instanceProduct{product}

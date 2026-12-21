@@ -2,13 +2,31 @@ package fuzzer
 
 import (
 	"fmt"
+	"math"
+	"slices"
+	"time"
+
 	"toolkit/internal/aftergo"
 )
 
 const (
-	timeoutThreshold = 3
+	timeoutThreshold = len(globalWaitMS)
 	transitiveWeight = 0.85
+	maxGlobalTimeout = 600 // seconds, including cold start
 )
+
+// globalExecutionTimeout consumes completed pre-execution durations. Use
+// nearest-rank P95 and round the resulting process limit up to whole seconds.
+func globalExecutionTimeout(samples []time.Duration) int {
+	n := len(samples)
+	if n == 0 {
+		return maxGlobalTimeout
+	}
+	slices.Sort(samples)
+	median := (samples[(n-1)/2].Seconds() + samples[n/2].Seconds()) / 2
+	p95 := samples[(95*n-1)/100].Seconds()
+	return min(maxGlobalTimeout, max(30, int(math.Ceil(max(3*median, 1.5*p95)))))
+}
 
 // Only direct entry observations enter this graph. Paths encode the full
 // instancePoint for an entry (site and seq fields of the point are zero).

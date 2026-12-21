@@ -45,7 +45,8 @@ func (co *CorpusOp) applyRun(run *RunContext, sessionID uint32, test string) int
 		if !sent || event.WaitMicros < 0 || event.WaitMicros > event.Wait().Microseconds() {
 			return
 		}
-		if event.Status == oporder.Covered || event.Status == oporder.Timeout && previous.Status != oporder.Covered {
+		validTimeout := event.Status == oporder.Timeout && (co.unmatched == nil || run.outcome == executionCompleted)
+		if event.Status == oporder.Covered || validTimeout && previous.Status != oporder.Covered {
 			expected[event.Target] = event
 		}
 	})
@@ -69,20 +70,30 @@ func (co *CorpusOp) applyRun(run *RunContext, sessionID uint32, test string) int
 			covered++
 			finished[site] = oporder.Covered
 		case oporder.Timeout:
+			delete(co.unmatched, site)
 			co.pairTimeouts[site]++
 			if co.pairTimeouts[site] == opMaxTimeouts {
 				finished[site] = oporder.Timeout
 			}
+		case aftergo.Unmatched:
+			// OP-only batches must also converge when a site never executes.
+			if co.unmatched != nil {
+				co.unmatched[site]++
+				if co.unmatched[site] == globalMaxUnmatched {
+					finished[site] = aftergo.Unmatched
+				}
+			}
 		}
-		fmt.Printf("[OP_ATTEMPT] session=%d test=%q batch_id=%d pre=%d next=%d wait_ms=%d status=%s wait_us=%d retired=%t\n",
+		fmt.Printf("[OP_ATTEMPT] session=%d test=%q batch_id=%d pre=%d next=%d wait_ms=%d status=%s wait_us=%d retired=%t unresolved=%t\n",
 			sessionID, test, input.BatchID, site.Pre, site.Next, target.WaitMS,
-			event.Status, event.WaitMicros, finished[site] == oporder.Timeout)
+			event.Status, event.WaitMicros, finished[site] == oporder.Timeout, finished[site] == aftergo.Unmatched)
 	}
 	if len(finished) == 0 {
 		return covered
 	}
 	for site, status := range finished {
 		co.terminal[site] = status
+		delete(co.unmatched, site)
 		delete(co.pairTimeouts, site)
 		delete(co.attempts, site)
 	}
@@ -95,6 +106,8 @@ func (co *CorpusOp) applyRun(run *RunContext, sessionID uint32, test string) int
 			co.CoveredConPairs[key] = pair
 		case oporder.Timeout:
 			co.InfeasiblePairs[key] = pair
+		case aftergo.Unmatched:
+			// No signal is not evidence of infeasibility.
 		default:
 			continue
 		}

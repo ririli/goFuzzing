@@ -42,7 +42,7 @@ func TestCandidateTwoChildProcess(t *testing.T) {
 	start(20, func() { start(40, nil) })
 	start(30, nil)
 	running.Wait()
-	if os.Getenv(aftergo.BatchEnv) == "" {
+	if os.Getenv(aftergo.BatchEnv) == "" && os.Getenv(aftergo.BatchFileEnv) == "" {
 		fmt.Fprintln(os.Stderr, "[COVERED] 10,40|:10,:40|1.00|observed;")
 	}
 	goroutine.PrintGoroutinePairs()

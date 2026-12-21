@@ -61,6 +61,7 @@ func TestMonitorExecutionLogHelper(t *testing.T) {
 	cfg := sessionHelperConfig(t, "wait")
 	switch mode {
 	case "timeout":
+		cfg.NoSchedule = true // This fixture exercises a fixed one-second process limit.
 		cfg.TimeOut = 1
 		cfg.MaxFuzzTime = 5
 		cfg.MaxExecution = 1

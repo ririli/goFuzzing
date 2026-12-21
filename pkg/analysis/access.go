@@ -140,8 +140,8 @@ func (a *analyzer) propagate() {
 	a.propagateSet(func(s *Summary) Set { return s.Unknown })
 }
 
-// Invert direct accesses into object -> function contexts. Each fact crosses
-// a caller edge at most once, even for mutually recursive functions.
+// Only launch sites consume transitive facts. Use a generation stamp for
+// intermediate contexts instead of copying every fact into every caller.
 func (a *analyzer) propagateSet(selectSet func(*Summary) Set) {
 	users := make(map[string][]*Summary)
 	for fn := range a.callers {
@@ -149,15 +149,25 @@ func (a *analyzer) propagateSet(selectSet func(*Summary) Set) {
 			users[key] = append(users[key], fn)
 		}
 	}
-	for key, queue := range users {
+	seen := make(map[*Summary]int, len(a.callers))
+	generation := 0
+	var queue []*Summary
+	for key, sources := range users {
+		generation++
+		queue = append(queue[:0], sources...)
+		for _, source := range sources {
+			seen[source] = generation
+		}
 		for i := 0; i < len(queue); i++ {
 			for _, caller := range a.callers[queue[i]] {
-				set := selectSet(caller)
-				if !set[key] {
-					set[key] = true
-					if len(a.callers[caller]) != 0 {
-						queue = append(queue, caller)
-					}
+				if seen[caller] == generation {
+					continue
+				}
+				seen[caller] = generation
+				if len(a.callers[caller]) == 0 {
+					selectSet(caller)[key] = true
+				} else {
+					queue = append(queue, caller)
 				}
 			}
 		}

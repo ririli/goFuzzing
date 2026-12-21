@@ -20,7 +20,7 @@ type Config struct {
 	DisableEntryReduction bool
 
 	MaxWorker    int
-	MaxExecution int
+	MaxExecution int // 仅用于非全局搜索
 	SingleCrash  bool
 
 	LogLevel string
@@ -39,10 +39,10 @@ type Config struct {
 	SSAMode       string
 	SSAIndex      *analysis.Index
 
-	TimeOut         int
+	TimeOut         int // 非全局搜索的单次执行上限（秒），全局搜索按预执行耗时计算
 	RecoverTimeOut  int
-	MaxFuzzTime     int // 一次 Monitor.Start 整个 fuzzing 流程的墙钟时间上限（秒），0 = 不限时；与 TimeOut（单次执行超时）正交
-	MaxQuit         int
+	MaxFuzzTime     int    // 一次 Monitor.Start 整个 fuzzing 流程的墙钟时间上限（秒），0 = 不限时；与 TimeOut（单次执行超时）正交
+	MaxQuit         int    // 仅用于非全局搜索
 	MaxPreExecRound int    // 预执行轮次上限
 	Phase           uint32 // 0=预执行种子收集, 1=fuzzing阶段 (CorpusGort写入, CorpusOp读取)
 

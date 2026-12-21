@@ -12,6 +12,7 @@ import (
 const (
 	TraceEnv       = "GOPIE_AFTERGO_TRACE"
 	BatchEnv       = "GOPIE_INSTANCE_PAIRS"
+	BatchFileEnv   = "GOPIE_INSTANCE_PAIRS_FILE"
 	InputEnv       = "InputSpawn"
 	TraceLine      = "[AFTERGO_TRACE] "
 	TraceReadyLine = "[GOPIE_INSTANCE_TRACE_READY]"
@@ -27,8 +28,10 @@ type Batch struct {
 	SpawnWaitMS []int         `json:"spawn_wait_ms,omitempty"`
 }
 
+const MaxTargetWaitMS = 2000
+
 func TargetWait(waits []int, index int) time.Duration {
-	if index >= 0 && index < len(waits) && waits[index] > 0 && waits[index] <= 160 {
+	if index >= 0 && index < len(waits) && waits[index] > 0 && waits[index] <= MaxTargetWaitMS {
 		return time.Duration(waits[index]) * time.Millisecond
 	}
 	return 0
