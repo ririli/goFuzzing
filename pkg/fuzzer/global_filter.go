@@ -18,7 +18,19 @@ type entryFilter struct {
 	Counts            map[string]int
 	SameCounts        map[string]int
 	SitePairs         map[[2]uint64]string
+	Heuristics        map[[2]uint64]string
 	Rejected          map[aftergo.EntryTarget]bool
+}
+
+func (f *entryFilter) prunes(group [2]uint64, reason string) bool {
+	switch f.Mode {
+	case "prune":
+		return reason == "independent" || f.Heuristics[group] != ""
+	case "strict":
+		return reason == "independent"
+	default:
+		return false
+	}
 }
 
 func (f *entryFilter) skip(p instancePair) bool {
@@ -34,19 +46,24 @@ func (f *entryFilter) skip(p instancePair) bool {
 	}
 	left, right := key.Left.Site(), key.Right.Site()
 	group := [2]uint64{min(left, right), max(left, right)}
-	reason, seen := f.SitePairs[group]
-	if seen {
-		return f.Mode == "prune" && reason == "independent"
-	} else {
-		reason = "missing"
-		if f.index != nil {
-			reason = analysis.Decision(f.index.Sites[left], f.index.Sites[right])
-		}
-		if f.SitePairs == nil {
-			f.SitePairs = make(map[[2]uint64]string)
-		}
-		f.SitePairs[group] = reason
+	if reason, seen := f.SitePairs[group]; seen {
+		return f.prunes(group, reason)
 	}
+	reason := "missing"
+	if f.index != nil {
+		var extra string
+		reason, extra = f.index.Assess(left, right)
+		if extra != "" {
+			if f.Heuristics == nil {
+				f.Heuristics = make(map[[2]uint64]string)
+			}
+			f.Heuristics[group] = extra
+		}
+	}
+	if f.SitePairs == nil {
+		f.SitePairs = make(map[[2]uint64]string)
+	}
+	f.SitePairs[group] = reason
 	if left == right {
 		if f.SameCounts == nil {
 			f.SameCounts = make(map[string]int)
@@ -57,7 +74,7 @@ func (f *entryFilter) skip(p instancePair) bool {
 		f.Counts = make(map[string]int)
 	}
 	f.Counts[reason]++
-	if reason == "independent" && f.Mode == "prune" {
+	if f.prunes(group, reason) {
 		f.reject(key)
 		return true
 	}
@@ -112,38 +129,46 @@ func (f *entryFilter) unknownCauses() (affected, sole map[string]int) {
 	return affected, sole
 }
 
-func (f *entryFilter) log(id uint32, test, phase string) {
+func (f *entryFilter) log(id uint32, test, phase string) error {
 	if f.Mode == "" || f.Mode == "off" {
-		return
+		return nil
 	}
 	total := 0
 	for _, n := range f.Counts {
 		total += n
 	}
-	pruned := 0
-	if f.Mode == "prune" {
-		pruned = f.Counts["independent"]
+	pruned, extra := 0, 0
+	byRule := make(map[string]int)
+	for group, reason := range f.SitePairs {
+		rule := f.Heuristics[group]
+		if rule != "" {
+			byRule[rule]++
+		}
+		if f.prunes(group, reason) {
+			pruned++
+			if rule != "" {
+				extra++
+			}
+		}
 	}
 	fmt.Printf("[GLOBAL_SSA] session=%d test=%q phase=%s mode=%s digest=%s raw=%d kept=%d pruned=%d reasons=%v\n", id, test, phase, f.Mode, f.Digest, total, total-pruned, pruned, f.Counts)
-	same, keptGroups := 0, 0
+	fmt.Printf("[GLOBAL_SSA_HEURISTIC] session=%d test=%q phase=%s policy=%d candidates=%d pruned=%d rules=%v\n", id, test, phase, analysis.PolicyVersion, len(f.Heuristics), extra, byRule)
+	same, keptGroups := 0, total-pruned
 	cross := make(map[string]int)
 	for reason, n := range f.Counts {
 		same += f.SameCounts[reason]
 		cross[reason] = n - f.SameCounts[reason]
 	}
-	for _, reason := range f.SitePairs {
-		if f.Mode != "prune" || reason != "independent" {
-			keptGroups++
-		}
-	}
 	fmt.Printf("[GLOBAL_SSA_SITES] session=%d test=%q phase=%s same=%d cross=%d groups=%d kept_groups=%d same_reasons=%v cross_reasons=%v\n", id, test, phase, same, total-same, len(f.SitePairs), keptGroups, f.SameCounts, cross)
-	if err := f.report(id, test, phase); err != nil {
+	err := f.report(id, test, phase)
+	if err != nil {
 		fmt.Printf("[GLOBAL_SSA_REPORT_ERROR] session=%d test=%q error=%q\n", id, test, err)
 	}
 	if f.Counts["unknown"] > 0 {
 		affected, sole := f.unknownCauses()
 		fmt.Printf("[GLOBAL_SSA_UNKNOWN] session=%d test=%q phase=%s affected=%v sole=%v\n", id, test, phase, affected, sole)
 	}
+	return err
 }
 
 func (s *globalSearch) configure(cfg *Config) {

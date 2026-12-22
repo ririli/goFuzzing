@@ -54,7 +54,9 @@ G 模式的 `[GORT_INSTANCE_EDGE]` 供预执行构建动态创建路径，`[PRES
 
 ## 源码副本、模块和构建
 
-G 模式新副本默认在插桩前执行 SSA 分析，全局搜索默认读取二进制目录的摘要并按直接内存冲突剪枝。准备阶段用 `--no-ssa` 跳过分析，运行阶段用 `--ssa-mode off` 关闭过滤。详见[入口对过滤与排序](entry-policies.md)。
+G 模式新副本默认在插桩前执行 SSA 分析，全局搜索默认读取二进制目录的摘要并启用 V7 启发式剪枝。运行时用 `--ssa-mode strict` 保留 V6 对照，或用 `--ssa-mode record` 仅记录判断。准备阶段用 `--no-ssa` 跳过分析，运行阶段用 `--ssa-mode off` 关闭过滤。保留结果目录下的 `ssa_pairs.jsonl` 和匹配的摘要。详见[入口对过滤与排序](entry-policies.md)。
+
+只测 SSA 裁剪率时，在上面的 G 模式运行命令中加 `--ssa-measure-once`，另选空的结果目录。每个测试函数只预执行一次，在同一批候选上输出 `GLOBAL_SSA_COMPARE`。该模式不执行定向搜索，不能用来比较缺陷检出率。详见[单次预执行对照](entry-policies.md#单次预执行对照)。
 
 - 原始和 G 两份目录都位于 `/home/riri/realProjects/<项目目录>/`。原始副本只用于基线，插桩只对独立的新副本执行。
 - 每个会编译插桩代码的模块，先在 `go.mod` 加入 `replace toolkit => /home/riri/projects/gopie`，插桩后再加入 `require toolkit v0.0.0` 并执行 `go mod tidy`。

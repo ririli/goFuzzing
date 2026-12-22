@@ -16,6 +16,7 @@ import (
 // One row per session, including sessions with zero evaluated groups. A pair
 // occurs once per row, matching GLOBAL_SSA.raw, regardless of instance count.
 type ssaSession struct {
+	Policy  int                `json:"policy"`
 	Version int                `json:"version"`
 	Digest  string             `json:"digest"`
 	Binary  string             `json:"binary"`
@@ -31,10 +32,12 @@ type ssaSite struct {
 	Unknown []string `json:"unknown,omitempty"`
 }
 type ssaPair struct {
-	Left     uint64 `json:"left,string"`
-	Right    uint64 `json:"right,string"`
-	Reason   string `json:"reason"`
-	Conflict string `json:"conflict,omitempty"`
+	Heuristic string `json:"heuristic,omitempty"`
+	Pruned    bool   `json:"pruned"`
+	Left      uint64 `json:"left,string"`
+	Right     uint64 `json:"right,string"`
+	Reason    string `json:"reason"`
+	Conflict  string `json:"conflict,omitempty"`
 }
 
 var ssaReportMu sync.Mutex
@@ -43,7 +46,7 @@ func (f *entryFilter) report(id uint32, test, phase string) error {
 	if f.reportDir == "" || f.index == nil {
 		return nil
 	}
-	row := ssaSession{Version: analysis.Version, Digest: f.Digest, Binary: filepath.Base(f.binary), Session: id, Test: test, Phase: phase, Mode: f.Mode,
+	row := ssaSession{Policy: analysis.PolicyVersion, Version: analysis.Version, Digest: f.Digest, Binary: filepath.Base(f.binary), Session: id, Test: test, Phase: phase, Mode: f.Mode,
 		Sites: map[uint64]ssaSite{}, Pairs: make([]ssaPair, 0, len(f.SitePairs))}
 	for ids, reason := range f.SitePairs {
 		for _, site := range ids {
@@ -63,7 +66,7 @@ func (f *entryFilter) report(id uint32, test, phase string) error {
 			}
 			row.Sites[site] = ssaSite{Source: f.index.Sources[site], Unknown: slices.Sorted(maps.Keys(causes))}
 		}
-		pair := ssaPair{Left: ids[0], Right: ids[1], Reason: reason}
+		pair := ssaPair{Left: ids[0], Right: ids[1], Reason: reason, Heuristic: f.Heuristics[ids], Pruned: f.prunes(ids, reason)}
 		if reason == "direct" {
 			pair.Conflict = analysis.ConflictWitness(f.index.Sites[ids[0]], f.index.Sites[ids[1]])
 		}

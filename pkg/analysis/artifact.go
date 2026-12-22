@@ -26,9 +26,10 @@ type Manifest struct {
 }
 
 type Index struct {
-	Digest  string
-	Sources map[uint64]string
-	Sites   map[uint64]*Summary
+	Digest      string
+	Sources     map[uint64]string
+	Sites       map[uint64]*Summary
+	commonAlloc map[string]string
 }
 
 func digest(path string) (string, error) {
@@ -199,5 +200,6 @@ func Load(path, bin string) (*Index, error) {
 			index.Sites[id] = m.Sites[key]
 		}
 	}
+	index.commonAlloc = commonAllocations(index.Sites)
 	return index, nil
 }

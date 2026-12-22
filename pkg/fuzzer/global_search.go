@@ -127,6 +127,10 @@ func (s *globalSearch) refill(lane globalLane) {
 }
 
 func (s *globalSearch) nextCandidate(lane globalLane) *globalCandidate {
+	return s.scanCandidates(lane, false)
+}
+
+func (s *globalSearch) scanCandidates(lane globalLane, measureOnly bool) *globalCandidate {
 	for len(s.products[lane]) > 0 && !s.canceled() {
 		product := &s.products[lane][0]
 		before := *product
@@ -159,7 +163,7 @@ func (s *globalSearch) nextCandidate(lane globalLane) *globalCandidate {
 		} else if s.known[pair] || !pair.valid() {
 			continue
 		}
-		if s.filter.skip(pair) {
+		if s.filter.skip(pair) || measureOnly {
 			continue
 		}
 		target := &globalCandidate{pair: pair, originalPair: pair, cursor: cursor, lane: lane, order: uint64(len(s.known))}

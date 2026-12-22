@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 	"toolkit/cmd"
 	"toolkit/internal/inference"
@@ -43,11 +44,15 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 	}
 	// fuzztime 不做 0→默认 归一化：0 表示"不限时"（与上方 timeout/rtimeout 的 0→默认 兜底语义相反，勿混淆）
 	limits := "global_stop=exhaustion_or_deadline timeout=adaptive_30_600"
-	if feature == "mu" || feature == "nosched" {
+	preExecRounds := 30
+	if opts.SSAMeasureOnce {
+		limits = "ssa_measure_once=true directed_runs=0"
+		preExecRounds = 1
+	} else if feature == "mu" || feature == "nosched" {
 		limits = "max_execution=250 max_quit=64"
 	}
-	fmt.Printf("[CONFIG] feature=%q test_filter=%q no_schedule=%t random_select=%t seed=%d %s max_pre_exec_round=30\n",
-		feature, testFilter, feature == "nosched", feature == "random", seed, limits)
+	fmt.Printf("[CONFIG] feature=%q test_filter=%q no_schedule=%t random_select=%t seed=%d %s max_pre_exec_round=%d\n",
+		feature, testFilter, feature == "nosched", feature == "random", seed, limits, preExecRounds)
 	startTime := time.Now()
 	// 跨测试共享的 bug 集合：fuzzing 过程中收集 panic/data race 事件，
 	// 结束后聚合追加到 outDir 下的 allpanic.txt / alldatarace.txt
@@ -114,9 +119,13 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 	if feature != "mu" && feature != "nosched" {
 		for bin := range bin2tests {
 			indexes[bin] = loadIndex(bin)
+			if opts.SSAMeasureOnce && indexes[bin] == nil {
+				return fmt.Errorf("SSA measurement requires a verified manifest for %q", bin)
+			}
 		}
 	}
 
+	var incomplete atomic.Int32
 	go func() {
 		fmt.Println("----len bin2tests=", len(bin2tests)) // 测试文件的数量
 		for bin, tests := range bin2tests {
@@ -162,6 +171,16 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 					defer func() {
 						limit <- struct{}{}
 					}()
+					if opts.SSAMeasureOnce {
+						status, err := fuzzer.MeasureSSAOnce(cfg)
+						if err != nil {
+							incomplete.Add(1)
+							resCh <- fmt.Sprintf("%s\tSSA_INCOMPLETE\t%v\n", cfg.Fn, err)
+						} else {
+							resCh <- fmt.Sprintf("%s\t%s\n", cfg.Fn, status)
+						}
+						return
+					}
 					m := &fuzzer.Monitor{}
 					ok, detail := m.Start(cfg, limit)
 					var res string
@@ -192,6 +211,9 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 			fmt.Printf("%v [%v/%v]\t%s", time.Now().String(), cnt+1, total, v)
 			cnt++
 			if cnt == total {
+				if n := incomplete.Load(); n > 0 {
+					return fmt.Errorf("%d incomplete SSA measurements", n)
+				}
 				// A session can finish with group results still queued in logCh.
 				if testGroup != nil {
 					for {

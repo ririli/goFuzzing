@@ -16,9 +16,10 @@ import (
 )
 
 var opts struct {
-	TimeoutPolicy string `long:"timeout-policy" default:"downweight" choice:"downweight" choice:"prune" choice:"off" description:"Two-hop entry timeout policy"`
-	SSAMode       string `long:"ssa-mode" choice:"off" choice:"record" choice:"prune" description:"Static entry filtering (goroutine full/lite default: prune)"`
-	SSAFile       string `long:"ssa-file" description:"Build-specific SSA manifest (full/lite default: .gopie-ssa.json beside the binary)"`
+	TimeoutPolicy  string `long:"timeout-policy" default:"downweight" choice:"downweight" choice:"prune" choice:"off" description:"Two-hop entry timeout policy"`
+	SSAMode        string `long:"ssa-mode" choice:"off" choice:"record" choice:"strict" choice:"prune" description:"SSA entry filtering: prune (default, includes heuristics), strict (independent only), record, off"`
+	SSAMeasureOnce bool   `long:"ssa-measure-once" description:"Full only: compare SSA filters on a single natural execution per test, without directed fuzzing"`
+	SSAFile        string `long:"ssa-file" description:"Build-specific SSA manifest (full/lite default: .gopie-ssa.json beside the binary)"`
 
 	T           string  `long:"timeout" description:"Seconds for legacy modes and group checks/replay. Global G search uses adaptive 30-600s."`
 	RT          string  `long:"recovertimeout" description:"Output instrumented golang source file to the given file. Only allow when instrumenting single golang source file"`
@@ -175,6 +176,9 @@ func main() {
 		if opts.TASK == "full" || opts.TASK == "lite" {
 			opts.SSAMode = fuzzer.DefaultSSAMode
 		}
+	}
+	if opts.SSAMeasureOnce && (opts.TASK != "full" || opts.SSAMode == "off" || (opts.Feature != "" && opts.Feature != "full") || opts.TestGroup != nil) {
+		log.Fatal("--ssa-measure-once requires --task full, enabled SSA and ungrouped tests with the full feature")
 	}
 	if opts.TimeoutPolicy != "downweight" || opts.SSAMode != "off" {
 		if opts.TASK != "full" && opts.TASK != "lite" {

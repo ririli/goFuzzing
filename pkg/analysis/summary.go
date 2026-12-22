@@ -26,16 +26,21 @@ func newSummary() *Summary {
 const fieldSep = "::"
 
 // The hot path stops at the first conflict. Reports request a stable witness.
-func conflictLocation(a, b *Summary, stable bool) string {
+func conflictLocation(a, b *Summary, stable bool, ignore func(string) bool) string {
 	var found string
 	for _, check := range [][3]Set{
 		{a.Writes, b.Reads, b.ReadFields}, {b.Reads, a.Writes, a.WriteFields},
 		{b.Writes, a.Reads, a.ReadFields}, {a.Reads, b.Writes, b.WriteFields},
 		{a.Writes, b.Writes, b.WriteFields}, {b.Writes, a.Writes, a.WriteFields},
 	} {
-		for loc := range check[0] {
+		for original := range check[0] {
+			loc := original
 			for {
 				if check[1][loc] || check[2][loc] {
+					// A whole-object access against a field is always strong.
+					if ignore != nil && loc == original && !check[2][loc] && ignore(loc) {
+						break
+					}
 					if !stable {
 						return loc
 					}
@@ -59,7 +64,7 @@ func ConflictWitness(a, b *Summary) string {
 	if a == nil || b == nil {
 		return ""
 	}
-	return conflictLocation(a, b, true)
+	return conflictLocation(a, b, true, nil)
 }
 
 const (
@@ -118,7 +123,7 @@ func Decision(a, b *Summary) string {
 	switch {
 	case a == nil || b == nil:
 		return "missing"
-	case conflictLocation(a, b, false) != "":
+	case conflictLocation(a, b, false, nil) != "":
 		return "direct"
 	case uncertainConflict(a, b):
 		return "unknown"

@@ -19,7 +19,8 @@ Options:
   --disable-inference LIST  Comma-separated inference rules to disable (default: all enabled)
   --no-entry-reduction      Keep ancestor entry targets for G-mode comparison
   --timeout-policy MODE     downweight (default), prune or off for two-hop entry timeouts
-  --ssa-mode MODE           prune (G default), record or off for SSA entry filtering
+  --ssa-mode MODE           prune (G default, includes heuristics), strict, record or off
+  --ssa-measure-once        One natural execution per test, report SSA pairs without fuzzing
   --ssa-file FILE           SSA manifest (default: BIN_DIR/.gopie-ssa.json)
   --seed N                  Selection seed for --feature random (default: 1)
   --test-filter REGEX       Run only tests whose original name matches REGEX
@@ -42,6 +43,7 @@ disable_inference=""
 no_entry_reduction=false
 timeout_policy=downweight
 ssa_mode=""
+ssa_measure_once=false
 ssa_file=""
 seed=""
 test_filter=""
@@ -64,6 +66,7 @@ while (($# > 0)); do
         --no-entry-reduction) no_entry_reduction=true; shift ;;
         --timeout-policy) timeout_policy=${2:?missing timeout policy}; shift 2 ;;
         --ssa-mode) ssa_mode=${2:?missing SSA mode}; shift 2 ;;
+        --ssa-measure-once) ssa_measure_once=true; shift ;;
         --ssa-file) ssa_file=${2:?missing SSA file}; shift 2 ;;
         --seed) seed=${2:?missing value for --seed}; shift 2 ;;
         --test-filter) test_filter=${2:?missing value for --test-filter}; shift 2 ;;
@@ -97,8 +100,15 @@ if [[ -z "$ssa_mode" ]]; then
         fi
     fi
 fi
-case "$ssa_mode" in off|record|prune) ;; *) echo "Invalid --ssa-mode" >&2; exit 2 ;; esac
+case "$ssa_mode" in off|record|strict|prune) ;; *) echo "Invalid --ssa-mode" >&2; exit 2 ;; esac
 policy_args=(--timeout-policy "$timeout_policy" --ssa-mode "$ssa_mode")
+if $ssa_measure_once; then
+    if [[ "$ssa_mode" == off || ${feature:-full} != full || -n "$group_bin" || -n "$group_pattern" ]]; then
+        echo "ERROR: --ssa-measure-once requires an SSA manifest, enabled SSA, full feature and ungrouped tests" >&2
+        exit 2
+    fi
+    policy_args+=(--ssa-measure-once)
+fi
 if [[ "$ssa_mode" != off ]]; then
     ssa_file=${ssa_file:-"$bin_dir/.gopie-ssa.json"}
     policy_args+=(--ssa-file "$ssa_file")
@@ -239,7 +249,8 @@ if [[ "$feature" != "mu" && "$feature" != "nosched" ]]; then
     policy_file="$out_dir/.entry-policy"
     policy="v5 $timeout_policy $ssa_mode"
     if [[ "$ssa_mode" != off ]]; then
-        policy+=" direct-memory-v6"
+        policy+=" direct-memory-v6 filter-v7"
+        if $ssa_measure_once; then policy+=" measure-once"; fi
         digest=$(sha256sum < "$ssa_file") || digest=missing
         policy+=" $digest"
         # Include binary identities before trusting even a PROJECT_COMPLETE marker.

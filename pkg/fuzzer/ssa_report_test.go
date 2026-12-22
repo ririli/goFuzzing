@@ -7,8 +7,50 @@ import (
 	"sync"
 	"testing"
 
+	"toolkit/internal/aftergo"
 	"toolkit/pkg/analysis"
 )
+
+func TestHeuristicModesAndReporting(t *testing.T) {
+	root := aftergo.RootPath("TestPolicy")
+	idx := &analysis.Index{Sources: map[uint64]string{1: "caller:12", 2: "caller:25"}, Sites: map[uint64]*analysis.Summary{
+		1: {Reads: analysis.Set{"a": true, "b": true}, Unknown: analysis.Set{"dynamic-or-builtin:f": true}},
+		2: {Writes: analysis.Set{"c": true}},
+	}}
+	for _, mode := range []string{"prune", "record", "strict", "off"} {
+		t.Run(mode, func(t *testing.T) {
+			s := newGlobalSearch(t.Context())
+			dir := t.TempDir()
+			s.configure(&Config{Bin: "demo.test", SSAIndex: idx, SSAReportDir: dir, SSAMode: mode})
+			want := mode == "prune"
+			for i := 1; i <= 3; i++ {
+				if s.filter.skip(globalEntry(root.Child(2, i), root.Child(1, i))) != want {
+					t.Fatal("wrong skip on repeated site pair")
+				}
+			}
+			s.filter.log(1, "TestPolicy", "main")
+			data, err := os.ReadFile(filepath.Join(dir, "ssa_pairs.jsonl"))
+			if mode == "off" {
+				if !os.IsNotExist(err) {
+					t.Fatal("off wrote a report")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var row ssaSession
+			if err = json.Unmarshal(data, &row); err != nil {
+				t.Fatal(err)
+			}
+			if row.Policy != analysis.PolicyVersion || len(row.Pairs) != 1 || row.Pairs[0].Reason != "unknown" ||
+				row.Pairs[0].Heuristic != analysis.DisjointObserved || row.Pairs[0].Pruned != want ||
+				s.filter.Counts["unknown"] != 1 || s.filter.Counts["independent"] != 0 {
+				t.Fatalf("wrong accounting: %+v", row)
+			}
+		})
+	}
+}
 
 func TestConcurrentSessionReports(t *testing.T) {
 	dir := t.TempDir()
