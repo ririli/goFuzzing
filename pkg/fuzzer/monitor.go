@@ -468,9 +468,6 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 	// before the first directed job is submitted.
 	var samples []time.Duration
 	execTimeout := cfg.TimeOut
-	if global != nil {
-		execTimeout = maxGlobalTimeout
-	}
 	newRun := func() RunContext {
 		return RunContext{
 			preExec: atomic.LoadUint32(&cfg.Phase) == 0,
@@ -733,7 +730,7 @@ func (m *Monitor) Start(cfg *Config, ticket chan struct{}) (bool, []string) {
 				gort.TryEndPreExec(cfg.MaxPreExecRound)
 			}
 			if global != nil && ctx.preExec && preExecInProgress == 0 && !gort.InPreExec() {
-				execTimeout = globalExecutionTimeout(samples)
+				execTimeout = globalExecutionTimeout(samples, cfg.TimeOut)
 				fmt.Printf("[GLOBAL_TIMEOUT] session=%d test=%q samples=%d timeout_s=%d\n", wid, cfg.Fn, len(samples), execTimeout)
 				fmt.Printf("[GLOBAL_PRESTAGE] witnesses=%d overlap_evidence=%d session=%d test=%q\n",
 					len(global.traces), len(global.overlapEvidence), wid, cfg.Fn)

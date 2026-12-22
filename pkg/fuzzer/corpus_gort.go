@@ -385,14 +385,6 @@ func (p *CorpusGort) addInferredPairIndexedLocked(indexes *pairIndexes, gid1, gi
 	return true
 }
 
-func (p *CorpusGort) inferFromAnchorLocked(anchor *feedback.GortPairInfo) int {
-	indexes, ok := p.indexPairsLocked()
-	if !ok {
-		return 0
-	}
-	return p.inferFromAnchorIndexedLocked(indexes, anchor)
-}
-
 func (p *CorpusGort) inferFromAnchorIndexedLocked(indexes *pairIndexes, anchor *feedback.GortPairInfo) int {
 	if p.canceled() {
 		return 0

@@ -12,7 +12,7 @@ Options:
   --bin-dir DIR             Directory containing Linux test binaries
   --out-dir DIR             Directory for logs and aggregated reports
   --granularity MODE        goroutine only
-  --timeout SECONDS         Legacy modes and group checks/replay (default: 60). Global search uses adaptive 30-600s
+  --timeout SECONDS         Execution cap (default: 600). Global search adapts within this cap
   --fuzz-time SECONDS       Per-test fuzzing session limit (default: 0, unlimited)
   --recover-timeout SECONDS Recovery timeout (default: 200)
   --feature MODE            full, nosched, random, or mu (default: full)
@@ -35,7 +35,7 @@ EOF
 bin_dir="testbins/nonblocking"
 out_dir=""
 granularity="goroutine"
-timeout_seconds=60
+timeout_seconds=600
 fuzz_time_seconds=0
 recover_timeout_seconds=200
 feature=""
@@ -288,7 +288,7 @@ mkdir -p -- "$done_dir"
 
 echo "BinDir: $bin_dir"
 echo "OutDir: $out_dir"
-echo "Granularity: $granularity, Legacy/group-check/replay timeout: ${timeout_seconds}s, FuzzTime: ${fuzz_time_seconds}s, RecoverTimeout: ${recover_timeout_seconds}s, Feature: ${feature:-full}, Filter: ${test_filter:-all}"
+echo "Granularity: $granularity, Execution cap: ${timeout_seconds}s, FuzzTime: ${fuzz_time_seconds}s, RecoverTimeout: ${recover_timeout_seconds}s, Feature: ${feature:-full}, Filter: ${test_filter:-all}"
 echo "Resume: $resume"
 echo "Found ${#bins[@]} binaries"
 echo

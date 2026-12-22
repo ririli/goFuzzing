@@ -24,7 +24,9 @@ func Lite(bin, fn string, llevel string, timeout, recovertimeout, fuzztime int, 
 			cfg.SSAReportDir = "gopieRes"
 		}
 		cfg.LogLevel = llevel
-		cfg.TimeOut = timeout
+		if timeout > 0 {
+			cfg.TimeOut = timeout
+		}
 		cfg.RecoverTimeOut = recovertimeout
 		cfg.MaxFuzzTime = fuzztime // 0 = 不限时，直传（lite 无默认兜底，与 timeout 的 0 语义不同）
 		cfg.MaxWorker = maxworker

@@ -21,7 +21,7 @@ var opts struct {
 	SSAMeasureOnce bool   `long:"ssa-measure-once" description:"Full only: compare SSA filters on a single natural execution per test, without directed fuzzing"`
 	SSAFile        string `long:"ssa-file" description:"Build-specific SSA manifest (full/lite default: .gopie-ssa.json beside the binary)"`
 
-	T           string  `long:"timeout" description:"Seconds for legacy modes and group checks/replay. Global G search uses adaptive 30-600s."`
+	T           int32   `long:"timeout" description:"Execution cap in seconds. Global search adapts up to this cap after pre-execution (default: 600)."`
 	RT          string  `long:"recovertimeout" description:"Output instrumented golang source file to the given file. Only allow when instrumenting single golang source file"`
 	FT          string  `long:"fuzztime" description:"per-test total fuzzing session time limit in seconds, 0 = unlimited"`
 	PATH        string  `long:"path" description:"path"`
@@ -201,40 +201,19 @@ func main() {
 		if err := analysis.Analyze(opts.PATH, opts.SSAFile); err != nil {
 			log.Fatal(err)
 		}
-	case "lite":
-		var timeout, rtimeout, fuzztime int64
-		var maxworker int
-		if opts.RT != "" {
-			rtimeout, _ = strconv.ParseInt(opts.RT, 10, 32)
+	case "lite", "full":
+		if opts.T < 0 {
+			log.Fatal("--timeout cannot be negative")
 		}
-		if opts.T != "" {
-			timeout, _ = strconv.ParseInt(opts.T, 10, 32)
+		timeout := int(opts.T)
+		rtimeout, _ := strconv.ParseInt(opts.RT, 10, 32)
+		fuzztime, _ := strconv.ParseInt(opts.FT, 10, 32)
+		maxworker, _ := strconv.ParseInt(opts.MaxWoker, 10, 32)
+		if opts.TASK == "lite" {
+			Lite(opts.PATH, opts.Fn, opts.LL, timeout, int(rtimeout), int(fuzztime), int(maxworker), disabled, opts.NoEntryReduction)
+			return
 		}
-		if opts.FT != "" {
-			fuzztime, _ = strconv.ParseInt(opts.FT, 10, 32)
-		}
-		if opts.MaxWoker != "" {
-			max, _ := strconv.ParseInt(opts.MaxWoker, 10, 32)
-			maxworker = int(max)
-		}
-		Lite(opts.PATH, opts.Fn, opts.LL, int(timeout), int(rtimeout), int(fuzztime), maxworker, disabled, opts.NoEntryReduction)
-	case "full":
-		var timeout, rtimeout, fuzztime int64
-		if opts.RT != "" {
-			rtimeout, _ = strconv.ParseInt(opts.RT, 10, 32)
-		}
-		if opts.T != "" {
-			timeout, _ = strconv.ParseInt(opts.T, 10, 32)
-		}
-		if opts.FT != "" {
-			fuzztime, _ = strconv.ParseInt(opts.FT, 10, 32)
-		}
-		var maxworker int
-		if opts.MaxWoker != "" {
-			max, _ := strconv.ParseInt(opts.MaxWoker, 10, 32)
-			maxworker = int(max)
-		}
-		if err := Full(opts.PATH, opts.LL, opts.Feature, seed, maxworker, int(timeout), int(rtimeout), int(fuzztime), opts.OutDir, opts.TestGroup, testFilterValue(opts.TestFilter), repeat, disabled, opts.NoEntryReduction); err != nil {
+		if err := Full(opts.PATH, opts.LL, opts.Feature, seed, int(maxworker), timeout, int(rtimeout), int(fuzztime), opts.OutDir, opts.TestGroup, testFilterValue(opts.TestFilter), repeat, disabled, opts.NoEntryReduction); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

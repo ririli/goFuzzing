@@ -40,7 +40,7 @@ type Config struct {
 	SSAIndex      *analysis.Index
 	SSAReportDir  string
 
-	TimeOut         int // 非全局搜索的单次执行上限（秒），全局搜索按预执行耗时计算
+	TimeOut         int // 单次执行上限（秒），全局搜索根据预执行耗时进一步缩短
 	RecoverTimeOut  int
 	MaxFuzzTime     int    // 一次 Monitor.Start 整个 fuzzing 流程的墙钟时间上限（秒），0 = 不限时；与 TimeOut（单次执行超时）正交
 	MaxQuit         int    // 仅用于非全局搜索
@@ -61,7 +61,7 @@ func DefaultConfig() *Config {
 		SingleCrash:     false,
 		LogLevel:        "normal",
 		UseMutate:       true,
-		TimeOut:         30,
+		TimeOut:         600,
 		RecoverTimeOut:  100,
 		MaxFuzzTime:     0, // 0 = 不限时，保持默认行为
 		MaxQuit:         500,

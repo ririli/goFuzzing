@@ -57,6 +57,7 @@ func TestGlobalStopsAfterUnmatchedTargets(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "runs")
 			t.Setenv("GOPIE_BUDGET_FIXTURE", path)
 			cfg := DefaultConfig()
+			cfg.TimeOut = 500
 			cfg.Bin, cfg.Fn = exe, "TestBudgetFixture"
 			cfg.MaxWorker, cfg.MaxPreExecRound = tc.workers, 1
 			cfg.MaxExecution, cfg.MaxQuit, cfg.MaxFuzzTime = 1, 1, 10
@@ -74,7 +75,7 @@ func TestGlobalStopsAfterUnmatchedTargets(t *testing.T) {
 			for i, line := range lines {
 				limit, data, _ := strings.Cut(line, " ")
 				if i < tc.workers {
-					if limit != "600" || data != "" {
+					if limit != "500" || data != "" {
 						t.Fatal(line)
 					}
 					continue
@@ -104,6 +105,13 @@ func TestGlobalStopsAfterUnmatchedTargets(t *testing.T) {
 }
 
 func TestGlobalExecutionTimeout(t *testing.T) {
+	for _, limit := range []int{10, 500, 900} {
+		for _, samples := range [][]time.Duration{nil, {400 * time.Second}} {
+			if got := globalExecutionTimeout(samples, limit); got != limit {
+				t.Fatalf("samples=%v: got %d, want cap %d", samples, got, limit)
+			}
+		}
+	}
 	for _, tc := range []struct {
 		samples []time.Duration
 		want    int
@@ -114,7 +122,7 @@ func TestGlobalExecutionTimeout(t *testing.T) {
 		{[]time.Duration{time.Second, 41 * time.Second, 2 * time.Second}, 62},
 		{[]time.Duration{400 * time.Second}, 600},
 	} {
-		if got := globalExecutionTimeout(tc.samples); got != tc.want {
+		if got := globalExecutionTimeout(tc.samples, 600); got != tc.want {
 			t.Fatalf("%v: got %d, want %d", tc.samples, got, tc.want)
 		}
 	}

@@ -17,7 +17,7 @@ import (
 
 func Full(path string, llevel string, feature string, seed int64, maxworker int, timeout, rtimeout, fuzztime int, outDir string, testGroup *string, testFilter string, repeat int, disabled inference.Disabled, noEntryReduction bool) error {
 	if timeout == 0 {
-		timeout = 30
+		timeout = fuzzer.DefaultConfig().TimeOut
 	}
 	if rtimeout == 0 {
 		rtimeout = 200
@@ -43,7 +43,7 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 		fmt.Printf("[TEST_GROUP] bin=%q entry=%s members=%s repeat=%d\n", path, groupEntry, groupMembers, repeat)
 	}
 	// fuzztime 不做 0→默认 归一化：0 表示"不限时"（与上方 timeout/rtimeout 的 0→默认 兜底语义相反，勿混淆）
-	limits := "global_stop=exhaustion_or_deadline timeout=adaptive_30_600"
+	limits := fmt.Sprintf("global_stop=exhaustion_or_deadline timeout=adaptive_%d_%d", min(30, timeout), timeout)
 	preExecRounds := 30
 	if opts.SSAMeasureOnce {
 		limits = "ssa_measure_once=true directed_runs=0"

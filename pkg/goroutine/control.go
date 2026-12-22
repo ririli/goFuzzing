@@ -178,8 +178,3 @@ func (c *Config) isActive(gid uint64) bool {
 	_, ok := c.activeMap[gid]
 	return ok
 }
-
-// HasActive 返回是否有活跃的断点配置
-func (c *Config) HasActive() bool {
-	return atomic.LoadUint32(&c.hasActive) == 1
-}

@@ -83,7 +83,11 @@ func newCorpusSessionFixture() corpusSessionFixture {
 		scan:   func() bool { _, ok := p.indexPairsLocked(); return ok },
 		remove: func() { idx.remove(&p.sessionWork, unorderedPairIDs(1, 2), nil) },
 		infer: func() int {
-			return p.inferFromAnchorLocked(&feedback.GortPairInfo{Gid1: 3, Gid2: 4})
+			indexes, ok := p.indexPairsLocked()
+			if !ok {
+				return 0
+			}
+			return p.inferFromAnchorIndexedLocked(indexes, &feedback.GortPairInfo{Gid1: 3, Gid2: 4})
 		},
 		covered:   func() int { return len(p.CoveredConPairs) },
 		suspected: func() int { return len(p.SusConPairs) },

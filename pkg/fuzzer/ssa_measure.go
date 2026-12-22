@@ -20,7 +20,7 @@ func MeasureSSAOnce(cfg *Config) (string, error) {
 	id := atomic.AddUint32(&workerID, 1)
 	var counts executionCounts
 	defer counts.logSummary(id, cfg.Fn)
-	run := RunContext{preExec: true, In: Input{cmd: cfg.Bin, args: testArgs(cfg.Fn), timeout: maxGlobalTimeout,
+	run := RunContext{preExec: true, In: Input{cmd: cfg.Bin, args: testArgs(cfg.Fn), timeout: cfg.TimeOut,
 		recovertimeout: cfg.RecoverTimeOut, disabledRules: cfg.DisabledInference, spawnTrace: true}}
 	run.Out = new(Executor).RunContext(session, run.In)
 	outcome := run.executionOutcome(cfg.Fn)

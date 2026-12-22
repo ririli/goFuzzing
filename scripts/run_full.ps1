@@ -8,13 +8,13 @@
 #                     整轮结束后聚合报告为 OutDir\allpanic.txt 与 OutDir\alldatarace.txt，
 #                     并在 alldatarace.txt 最上方写入整个项目的总耗时
 #   -Granularity    : 调度颗粒度 [goroutine]，默认 goroutine，须与插桩时保持一致
-#   -Timeout        : 单次子进程执行超时时间（秒），默认 60。fuzz 会循环调用测试二进制数千次，
+#   -Timeout        : 单次子进程执行超时时间（秒），默认 600。fuzz 会循环调用测试二进制数千次，
 #                     该参数限制的是每一次调用的运行时长，并非整个流程的总超时
 #   -FuzzTime       : 单个测试函数的整个 fuzzing 会话总时长上限（秒），默认 0 = 不限时。
 #                     与 -Timeout（单次执行超时）正交
 #   -RecoverTimeout : panic 后恢复等待超时（秒），默认 200。当前预留参数，运行时尚未接线生效
 #
-# 用法: .\scripts\run_full.ps1 -BinDir  -OutDir zgortResult\nonblocking -Granularity goroutine -Timeout 60 -RecoverTimeout 300
+# 用法: .\scripts\run_full.ps1 -BinDir  -OutDir zgortResult\nonblocking -Granularity goroutine -Timeout 600 -RecoverTimeout 300
 
 param(
     [string]$BinDir = "testbins\nonblocking",
@@ -25,7 +25,7 @@ param(
     [ValidateSet("goroutine")]
     [string]$Granularity = "goroutine",
 
-    [int]$Timeout = 60,
+    [int]$Timeout = 600,
 
     [int]$FuzzTime = 0,
 
