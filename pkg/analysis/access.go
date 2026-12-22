@@ -115,6 +115,7 @@ func (a *analyzer) body(s *Summary, fn *ssa.Function, env bindings) {
 		a.access(s, v, env, true)
 	}
 	for _, c := range f.calls {
+		a.work.calls++
 		a.remaining--
 		if a.remaining < 0 {
 			s.Unknown["budget"] = true
@@ -138,6 +139,8 @@ func (a *analyzer) propagate() {
 	a.propagateSet(func(s *Summary) Set { return s.ReadFields })
 	a.propagateSet(func(s *Summary) Set { return s.WriteFields })
 	a.propagateSet(func(s *Summary) Set { return s.Unknown })
+	a.propagateSet(func(s *Summary) Set { return s.ReadKinds })
+	a.propagateSet(func(s *Summary) Set { return s.WriteKinds })
 }
 
 // Only launch sites consume transitive facts. Use a generation stamp for

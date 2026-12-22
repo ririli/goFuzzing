@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-const Version = 5
+const Version = 6
 
 // One manifest per fresh source copy. GIDs are supplied by the AST pass,
 // never reconstructed from the SSA traversal order.
@@ -26,8 +26,9 @@ type Manifest struct {
 }
 
 type Index struct {
-	Digest string
-	Sites  map[uint64]*Summary
+	Digest  string
+	Sources map[uint64]string
+	Sites   map[uint64]*Summary
 }
 
 func digest(path string) (string, error) {
@@ -192,7 +193,7 @@ func Load(path, bin string) (*Index, error) {
 	if m.Instrumented == "" || m.Binaries[filepath.Base(bin)] != sum {
 		return nil, fmt.Errorf("SSA binary mismatch")
 	}
-	index := &Index{Digest: fmt.Sprintf("%x", sha256.Sum256(data)), Sites: make(map[uint64]*Summary)}
+	index := &Index{Sources: m.IDs, Digest: fmt.Sprintf("%x", sha256.Sum256(data)), Sites: make(map[uint64]*Summary)}
 	for id, key := range m.IDs {
 		if key != "" {
 			index.Sites[id] = m.Sites[key]

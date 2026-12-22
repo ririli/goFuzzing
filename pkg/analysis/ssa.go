@@ -106,19 +106,41 @@ func (m *Manifest) analyzeModule(dir string) error {
 			continue
 		}
 		a.remaining = siteBudget
+		a.queries = make(map[query]Set)
+		a.active = make(map[query]bool)
 		a.launch(launch)
+		if a.remaining <= 0 {
+			a.work.exhausted++
+		}
 	}
 	a.propagate()
+	fmt.Printf("[SSA_WORK] dir=%q address=%d calls=%d dispatch=%d cache_hits=%d cycles=%d exhausted=%d\n",
+		dir, a.work.address, a.work.calls, a.work.dispatch, a.work.hits, a.work.cycles, a.work.exhausted)
 	fmt.Printf("[SSA_MODULE] dir=%q packages=%d load_ms=%d build_ms=%d summary_ms=%d\n", dir, len(good), loaded.Sub(start).Milliseconds(), built.Sub(loaded).Milliseconds(), time.Since(built).Milliseconds())
 	return nil
 }
 
 type binding struct {
 	address, contents Set
-	// Only exact interface boxes and plain functions can specialize a call.
-	target ssa.Value
+	target            ssa.Value
+	capture           bindings
 }
-type bindings map[ssa.Value]binding
+
+// Each binding frame identifies a distinct calling context.
+type frame struct {
+	values map[ssa.Value]binding
+	id     uint64
+}
+type bindings = *frame
+
+func newBindings() bindings { return &frame{values: map[ssa.Value]binding{}} }
+func (env *frame) get(v ssa.Value) binding {
+	if env == nil {
+		return binding{}
+	}
+	return env.values[v]
+}
+
 type contextKey struct {
 	fn   *ssa.Function
 	args string
@@ -131,6 +153,10 @@ type analyzer struct {
 	callers   map[*Summary][]*Summary
 	depth     int
 	remaining int
+	work      struct{ address, calls, dispatch, hits, cycles, exhausted int }
+	nextFrame uint64
+	queries   map[query]Set
+	active    map[query]bool
 }
 
 func (a *analyzer) position(pos token.Pos) string {
@@ -140,12 +166,8 @@ func (a *analyzer) position(pos token.Pos) string {
 
 // Array indices and map entries share a location. A partial phi retains
 // known alternatives AND an unknown marker.
-func (a *analyzer) locations(v ssa.Value, env bindings, depth int) Set {
-	a.remaining--
-	if depth > 32 || a.remaining < 0 {
-		return Set{"": true}
-	}
-	if s, ok := env[v]; ok {
+func (a *analyzer) resolveLocation(v ssa.Value, env bindings, depth int) Set {
+	if s := env.get(v); s.address != nil {
 		return s.address
 	}
 	switch x := v.(type) {
@@ -209,14 +231,7 @@ func (a *analyzer) locations(v ssa.Value, env bindings, depth int) Set {
 			return a.result(call, x.Index, env, depth+1)
 		}
 	case *ssa.Phi:
-		out := Set{}
-		for _, edge := range x.Edges {
-			maps.Copy(out, a.locations(edge, env, depth+1))
-			if a.remaining < 0 {
-				break
-			}
-		}
-		return out
+		return a.phiLocations(x, env, depth)
 	}
 	return Set{"": true}
 }
@@ -224,12 +239,12 @@ func (a *analyzer) locations(v ssa.Value, env bindings, depth int) Set {
 // A closure often captures a cell containing a pointer, not the pointer
 // itself. Include every direct store. Escaped cells may also be rewritten
 // indirectly, so retain uncertainty alongside their known targets.
-func (a *analyzer) contents(v ssa.Value, env bindings, depth int) Set {
-	if b, ok := env[v]; ok {
+func (a *analyzer) resolveContents(v ssa.Value, env bindings, depth int) Set {
+	if b := env.get(v); b.address != nil {
 		return b.contents
 	}
 	if f, ok := v.(*ssa.FieldAddr); ok {
-		return a.fieldContents(f, depth)
+		return a.fieldContents(f, env, depth)
 	}
 	cell, ok := v.(*ssa.Alloc)
 	if !ok || depth > 32 || a.remaining <= 0 {
@@ -272,6 +287,9 @@ func (a *analyzer) launch(g *ssa.Go) {
 			a.manifest.Sites[key] = newSummary()
 		}
 		a.link(t, a.manifest.Sites[key])
+		if a.remaining <= 0 {
+			a.manifest.Sites[key].Unknown["budget"] = true
+		}
 	}
 }
 
@@ -398,6 +416,12 @@ func (a *analyzer) external(fn *ssa.Function, c *ssa.CallCommon, env bindings) *
 }
 
 func (a *analyzer) call(c *ssa.CallCommon, parent bindings) *Summary {
+	return a.callBound(c, parent, parent)
+}
+
+// Arguments are evaluated by the caller. A returned closure's free variables
+// belong to the frame that created it, which may be a different invocation.
+func (a *analyzer) callBound(c *ssa.CallCommon, parent, capture bindings) *Summary {
 	fn := c.StaticCallee()
 	if fn == nil {
 		if builtin, ok := c.Value.(*ssa.Builtin); ok {
@@ -441,19 +465,27 @@ func (a *analyzer) call(c *ssa.CallCommon, parent bindings) *Summary {
 	if a.depth >= 48 || a.remaining <= 0 {
 		return uncertain("recursion-or-budget")
 	}
-	env := bindings{}
+	env := newBindings()
 	var key strings.Builder
-	bind := func(formal, actual ssa.Value) {
+	bind := func(formal, actual ssa.Value, parent bindings) {
 		switch formal.Type().Underlying().(type) {
 		case *types.Pointer, *types.Map, *types.Slice, *types.Chan, *types.TypeParam:
 			loc := a.locations(actual, parent, 0)
 			contents := a.contents(actual, parent, 0)
-			env[formal] = binding{address: loc, contents: contents}
+			env.values[formal] = binding{address: loc, contents: contents}
 			fmt.Fprintf(&key, "%q/%q;", slices.Sorted(maps.Keys(loc)), slices.Sorted(maps.Keys(contents)))
 		case *types.Interface, *types.Signature:
 			b := a.dispatchBinding(actual, parent)
 			if b.target != nil {
-				env[formal] = b
+				env.values[formal] = b
+			}
+			// Never merge two closure instances with different captured bindings.
+			if b.capture != nil {
+				if b.capture.id == 0 {
+					a.nextFrame++
+					b.capture.id = a.nextFrame
+				}
+				fmt.Fprintf(&key, "capture%d:", b.capture.id)
 			}
 			// The same box can be reached with different receiver locations.
 			fmt.Fprintf(&key, "%p:%q/%q;", b.target, slices.Sorted(maps.Keys(b.address)), slices.Sorted(maps.Keys(b.contents)))
@@ -463,7 +495,7 @@ func (a *analyzer) call(c *ssa.CallCommon, parent bindings) *Summary {
 		return uncertain("arguments")
 	}
 	for i, param := range fn.Params {
-		bind(param, c.Args[i])
+		bind(param, c.Args[i], parent)
 	}
 	if len(fn.FreeVars) > 0 {
 		closure, ok := c.Value.(*ssa.MakeClosure)
@@ -471,7 +503,7 @@ func (a *analyzer) call(c *ssa.CallCommon, parent bindings) *Summary {
 			return uncertain("closure")
 		}
 		for i, f := range fn.FreeVars {
-			bind(f, closure.Bindings[i])
+			bind(f, closure.Bindings[i], capture)
 		}
 	}
 	k := contextKey{fn, key.String()}
@@ -490,17 +522,31 @@ func (a *analyzer) call(c *ssa.CallCommon, parent bindings) *Summary {
 }
 
 func (a *analyzer) access(s *Summary, v ssa.Value, env bindings, write bool) {
-	dst, fields := s.Reads, s.ReadFields
-	if write {
-		dst, fields = s.Writes, s.WriteFields
+	if a.privateAccess(v) {
+		return
 	}
+	dst, fields, kinds := s.Reads, s.ReadFields, s.ReadKinds
+	if write {
+		dst, fields, kinds = s.Writes, s.WriteFields, s.WriteKinds
+	}
+	kind := "*"
+	if ptr, ok := v.Type().Underlying().(*types.Pointer); ok {
+		if basic, ok := ptr.Elem().Underlying().(*types.Basic); ok && basic.Kind() != types.UnsafePointer {
+			kind = basic.Name()
+		}
+	}
+	kinds[kind] = true
 	for loc := range a.locations(v, env, 0) {
 		if strings.HasPrefix(loc, incompatibleLayout) {
 			s.Unknown["pointer-reinterpretation"] = true
 			continue
 		}
 		if loc == "" {
-			s.Unknown["unresolved:"+v.Name()] = true
+			prefix := unknownRead
+			if write {
+				prefix = unknownWrite
+			}
+			s.Unknown[prefix+v.Name()] = true
 			continue
 		}
 		dst[loc] = true

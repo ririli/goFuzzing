@@ -81,6 +81,7 @@ type projectIndex struct {
 	overwritten Set
 	targets     map[*ssa.CallCommon][]*ssa.Function
 	captured    map[*ssa.FreeVar][]ssa.Value
+	private     map[ssa.Value]bool
 }
 
 // Instantiations and synthetic method wrappers may lack an SSA package.
@@ -99,6 +100,7 @@ func (p *projectIndex) ownsFunction(fn *ssa.Function) bool {
 
 func newProjectIndex(roots []*ssa.Package) *projectIndex {
 	p := &projectIndex{
+		private:   map[ssa.Value]bool{},
 		packages:  map[*types.Package]bool{},
 		globals:   map[*ssa.Global]string{},
 		fields:    map[*types.TypeName][]string{},

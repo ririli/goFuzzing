@@ -93,13 +93,13 @@ func launch(flag bool, f func(), c chan int){
 }
 `
 
-// Each increment costs at least two address lookups. Under the old 10,000
-// step limit the call after the increments was never visited.
+// Distinct index instructions still require a lookup each, even with the
+// address cache. The old 10,000 step limit would miss the final call.
 func TestSiteBudgetReachesLateCall(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "sample.go")
-	code := "package sample\nvar x, y int\nfunc tail(){y++}\nfunc work(){\n" +
-		strings.Repeat("x++\n", 5100) + "tail()\n}\nfunc start(){go work(); go tail()}\n"
+	code := "package sample\nvar x [1]int\nvar y int\nfunc tail(){y++}\nfunc work(){\n" +
+		strings.Repeat("x[0]++\n", 11000) + "tail()\n}\nfunc start(){go work(); go tail()}\n"
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module sample\n\ngo 1.25.0\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +181,9 @@ func TestSummaryAndBuildBinding(t *testing.T) {
 		{"lock()", "wait()", "independent"},
 		{"typedLoad()", "typedStore()", "direct"},
 		{"typedStore()", "load()", "independent"},
-		{"read(p)", "pure(X)", "unknown"},
+		{"read(p)", "pure(X)", "independent"},
+		{"read(p)", "read(&x)", "independent"},
+		{"read(p)", "write(p)", "unknown"},
 		{"onlyX()", "func(){s:=", "direct"},
 		{"onlyY()", "func(){s:=", "independent"},
 		{"lock()", "arithmetic(", "independent"},

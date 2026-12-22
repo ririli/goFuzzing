@@ -239,7 +239,7 @@ if [[ "$feature" != "mu" && "$feature" != "nosched" ]]; then
     policy_file="$out_dir/.entry-policy"
     policy="v5 $timeout_policy $ssa_mode"
     if [[ "$ssa_mode" != off ]]; then
-        policy+=" direct-memory-v4"
+        policy+=" direct-memory-v6"
         digest=$(sha256sum < "$ssa_file") || digest=missing
         policy+=" $digest"
         # Include binary identities before trusting even a PROJECT_COMPLETE marker.

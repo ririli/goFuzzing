@@ -38,6 +38,7 @@ type Config struct {
 	TimeoutPolicy string
 	SSAMode       string
 	SSAIndex      *analysis.Index
+	SSAReportDir  string
 
 	TimeOut         int // 非全局搜索的单次执行上限（秒），全局搜索按预执行耗时计算
 	RecoverTimeOut  int

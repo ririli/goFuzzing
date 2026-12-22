@@ -126,6 +126,7 @@ func Full(path string, llevel string, feature string, seed int64, maxworker int,
 				// 共享 bugset
 				//cfg.BugSet = bugset
 				cfg.Bin = bin
+				cfg.SSAReportDir = outDir
 				cfg.TimeoutPolicy, cfg.SSAMode, cfg.SSAIndex = opts.TimeoutPolicy, opts.SSAMode, indexes[bin]
 				cfg.Fn = test
 				if test == groupEntry {

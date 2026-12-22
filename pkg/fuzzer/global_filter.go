@@ -11,13 +11,14 @@ import (
 // Rejected is separate from generated/started/covered. Both overlap and
 // structural products can enumerate the same ordered pair of paths.
 type entryFilter struct {
-	Mode       string
-	Digest     string
-	index      *analysis.Index
-	Counts     map[string]int
-	SameCounts map[string]int
-	SitePairs  map[[2]uint64]string
-	Rejected   map[aftergo.EntryTarget]bool
+	Mode              string
+	reportDir, binary string
+	Digest            string
+	index             *analysis.Index
+	Counts            map[string]int
+	SameCounts        map[string]int
+	SitePairs         map[[2]uint64]string
+	Rejected          map[aftergo.EntryTarget]bool
 }
 
 func (f *entryFilter) skip(p instancePair) bool {
@@ -136,6 +137,9 @@ func (f *entryFilter) log(id uint32, test, phase string) {
 		}
 	}
 	fmt.Printf("[GLOBAL_SSA_SITES] session=%d test=%q phase=%s same=%d cross=%d groups=%d kept_groups=%d same_reasons=%v cross_reasons=%v\n", id, test, phase, same, total-same, len(f.SitePairs), keptGroups, f.SameCounts, cross)
+	if err := f.report(id, test, phase); err != nil {
+		fmt.Printf("[GLOBAL_SSA_REPORT_ERROR] session=%d test=%q error=%q\n", id, test, err)
+	}
 	if f.Counts["unknown"] > 0 {
 		affected, sole := f.unknownCauses()
 		fmt.Printf("[GLOBAL_SSA_UNKNOWN] session=%d test=%q phase=%s affected=%v sole=%v\n", id, test, phase, affected, sole)
@@ -155,6 +159,7 @@ func (s *globalSearch) configure(cfg *Config) {
 			s.filter.Mode = DefaultSSAMode
 		}
 		s.filter.index = cfg.SSAIndex
+		s.filter.reportDir, s.filter.binary = cfg.SSAReportDir, cfg.Bin
 		s.filter.Digest = cfg.SSAIndex.Digest
 	}
 }

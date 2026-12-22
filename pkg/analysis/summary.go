@@ -8,47 +8,119 @@ type Set map[string]bool
 // Summary covers one goroutine and its synchronous calls, excluding children.
 type Summary struct {
 	Reads, Writes, Unknown Set
+	ReadKinds, WriteKinds  Set
 	// Type projections are only compared with a receiver of unknown identity.
 	// Two distinct known instances do not conflict just because their types match.
 	ReadFields, WriteFields Set
 }
 
 func newSummary() *Summary {
-	return &Summary{Reads: Set{}, Writes: Set{}, Unknown: Set{}, ReadFields: Set{}, WriteFields: Set{}}
+	return &Summary{
+		Reads: Set{}, Writes: Set{}, Unknown: Set{}, ReadFields: Set{}, WriteFields: Set{},
+		ReadKinds: Set{}, WriteKinds: Set{},
+	}
 }
 
 // A concrete location is a global/allocation followed by zero or more
 // field components. A fallback location starts at a field with no root.
 const fieldSep = "::"
 
-func overlaps(a, b, bFields Set) bool {
-	for loc := range a {
-		if b[loc] || bFields[loc] {
-			return true
-		}
-		for i := strings.LastIndex(loc, fieldSep); i >= 0; i = strings.LastIndex(loc, fieldSep) {
-			loc = loc[:i]
-			if b[loc] || bFields[loc] {
-				return true
+// The hot path stops at the first conflict. Reports request a stable witness.
+func conflictLocation(a, b *Summary, stable bool) string {
+	var found string
+	for _, check := range [][3]Set{
+		{a.Writes, b.Reads, b.ReadFields}, {b.Reads, a.Writes, a.WriteFields},
+		{b.Writes, a.Reads, a.ReadFields}, {a.Reads, b.Writes, b.WriteFields},
+		{a.Writes, b.Writes, b.WriteFields}, {b.Writes, a.Writes, a.WriteFields},
+	} {
+		for loc := range check[0] {
+			for {
+				if check[1][loc] || check[2][loc] {
+					if !stable {
+						return loc
+					}
+					if found == "" || loc < found {
+						found = loc
+					}
+					break
+				}
+				i := strings.LastIndex(loc, fieldSep)
+				if i < 0 {
+					break
+				}
+				loc = loc[:i]
 			}
+		}
+	}
+	return found
+}
+
+func ConflictWitness(a, b *Summary) string {
+	if a == nil || b == nil {
+		return ""
+	}
+	return conflictLocation(a, b, true)
+}
+
+const (
+	unknownRead  = "unresolved:read:"
+	unknownWrite = "unresolved:write:"
+)
+
+// Distinct underlying scalar kinds cannot alias under ordinary Go semantics.
+// Containers, whole structs, and incomplete type data may overlap anything.
+func compatible(a, b Set) bool {
+	if len(a) == 0 || len(b) == 0 || a["*"] || b["*"] {
+		return true
+	}
+	for kind := range a {
+		if b[kind] {
+			return true
 		}
 	}
 	return false
 }
 
-func conflict(a, b *Summary) bool {
-	return overlaps(a.Writes, b.Reads, b.ReadFields) || overlaps(b.Reads, a.Writes, a.WriteFields) ||
-		overlaps(b.Writes, a.Reads, a.ReadFields) || overlaps(a.Reads, b.Writes, b.WriteFields) ||
-		overlaps(a.Writes, b.Writes, b.WriteFields) || overlaps(b.Writes, a.Writes, a.WriteFields)
+// Resolve only uncertainty about the address of a known operation.
+// Incomplete control flow and truncated analysis remain opaque.
+func uncertainConflict(a, b *Summary) bool {
+	pair := [2]*Summary{a, b}
+	var read, write [2]bool
+	for i, s := range pair {
+		for reason := range s.Unknown {
+			switch {
+			case strings.HasPrefix(reason, unknownRead):
+				read[i] = true
+			case strings.HasPrefix(reason, unknownWrite):
+				write[i] = true
+			default:
+				return true
+			}
+		}
+	}
+	// Check every unlocated operation against the opposite footprint.
+	for i, left := range pair {
+		right := pair[1-i]
+		mayWrite := write[1-i] || len(right.Writes) > 0
+		mayRead := read[1-i] || len(right.Reads) > 0
+		if read[i] && mayWrite && compatible(left.ReadKinds, right.WriteKinds) {
+			return true
+		}
+		if write[i] && (mayRead && compatible(left.WriteKinds, right.ReadKinds) ||
+			mayWrite && compatible(left.WriteKinds, right.WriteKinds)) {
+			return true
+		}
+	}
+	return false
 }
 
 func Decision(a, b *Summary) string {
 	switch {
 	case a == nil || b == nil:
 		return "missing"
-	case conflict(a, b):
+	case conflictLocation(a, b, false) != "":
 		return "direct"
-	case len(a.Unknown)+len(b.Unknown) > 0:
+	case uncertainConflict(a, b):
 		return "unknown"
 	default:
 		// Only direct memory conflicts are considered, not schedule equivalence.

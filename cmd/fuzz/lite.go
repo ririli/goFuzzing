@@ -19,6 +19,10 @@ func Lite(bin, fn string, llevel string, timeout, recovertimeout, fuzztime int, 
 		cfg := fuzzer.DefaultConfig()
 		cfg.Bin, cfg.Fn, cfg.LogCh = bin, fn, logCh
 		cfg.TimeoutPolicy, cfg.SSAMode, cfg.SSAIndex = opts.TimeoutPolicy, opts.SSAMode, index
+		cfg.SSAReportDir = opts.OutDir
+		if cfg.SSAReportDir == "" {
+			cfg.SSAReportDir = "gopieRes"
+		}
 		cfg.LogLevel = llevel
 		cfg.TimeOut = timeout
 		cfg.RecoverTimeOut = recovertimeout
